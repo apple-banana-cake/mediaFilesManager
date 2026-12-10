@@ -1,0 +1,11 @@
+@import url("scrollbars.css");
+*{box-sizing:border-box}body{margin:0;width:380px;background:#f8faf9;color:#1e312a;font:14px/1.5 system-ui,sans-serif}
+main{padding:16px}header,.toolbar,footer,nav{display:flex;align-items:center;gap:8px}header{justify-content:space-between;color:#46655b}
+#state{font-size:12px;background:#e1eee7;padding:3px 8px;border-radius:5px}h1{font-size:19px;line-height:1.35;margin:10px 0 4px;overflow-wrap:anywhere}
+p{margin:4px 0 10px;overflow-wrap:anywhere}#authors,#message{color:#4b5d55}#destinations{display:flex;gap:8px;flex-wrap:wrap}
+.toolbar{border-top:1px solid #d4dfd8;margin-top:12px;padding-top:12px}.toolbar strong{margin-right:auto}
+button,a{font:inherit}button{border:1px solid #b8c9bf;border-radius:5px;background:white;color:#284a3d;padding:4px 8px;cursor:pointer}
+button:disabled{opacity:.55;cursor:default}a{color:#245a46}#items{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:10px 0;max-height:280px;overflow:auto}
+.item{min-width:0}.item label{display:block;background:white;border:1px solid #bacdc2;border-radius:6px;padding:4px;cursor:pointer}
+.item label:has(:checked){border-color:#346e55}.thumb{height:65px;background:#eaf0ec;display:grid;place-items:center;color:#4d6659;border-radius:3px}.thumb img{width:100%;height:65px;object-fit:contain}
+.item input{accent-color:#246247}.item a{font-size:12px}.item span,.item label{font-size:12px}footer,nav{justify-content:flex-end}footer{margin-top:10px}#get{background:#246247;color:white;border-color:#246247;padding:7px 16px}#message:empty{display:none}[hidden]{display:none!important}

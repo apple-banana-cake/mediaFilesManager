@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>使用手册 · 媒体管理</title>
+  <link rel="icon" href="app-icon.svg">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="guide.css">
+  <script defer src="guide-content.js"></script>
+  <script defer src="guide-images.js"></script>
+  <script defer src="page-keys.js"></script>
+  <script defer src="guide.js"></script>
+  <script type="module" src="button-feedback.js"></script>
+</head>
+<body class="guide">
+  <header class="guide-bar">
+    <div class="guide-bar-inner">
+      <a class="guide-brand" href="#home"><img src="app-icon.svg" alt="">媒体管理<span>使用手册</span></a>
+      <form class="guide-search" role="search">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/></svg>
+        <input id="guide-query" type="search" aria-label="搜索手册" placeholder="搜索手册，例如「合并标签」" maxlength="160">
+      </form>
+      <a id="open-library" href="/">打开媒体库 ↗</a>
+    </div>
+  </header>
+  <div class="guide-layout">
+    <nav class="guide-toc" aria-label="使用手册目录">
+      <details open id="guide-outline">
+        <summary>手册目录</summary>
+        <ul id="guide-sections"></ul>
+      </details>
+    </nav>
+    <main class="guide-main" id="guide-page"></main>
+  </div>
+    <noscript>请启用 JavaScript 查看手册，或阅读项目根目录中的 user-guide.md。</noscript>
+</body>
+</html>

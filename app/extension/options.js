@@ -1,0 +1,2 @@
+async function refresh(retry=false){const status=document.getElementById('status');try{const result=await chrome.runtime.sendMessage({type:'mfm-connection-status',retry});status.textContent=result?.message||'尚未发现工具，请先启动工具。';document.getElementById('address').textContent=result?.origin?'本地地址：'+result.origin:'';}catch(error){status.textContent='连接检查失败：'+error.message;}}
+document.getElementById('retry').onclick=()=>refresh(true);refresh(true);setInterval(()=>refresh(),2000);

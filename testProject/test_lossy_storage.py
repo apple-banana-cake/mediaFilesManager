@@ -1,0 +1,157 @@
+"""Same-format, validated encodes on synthetic inputs in an isolated library."""
+import test_support
+import os
+import random
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+from PIL import Image, PngImagePlugin
+
+from src import lossy_attributes, lossy_storage as codec, paths
+
+
+class ReplacementAttributes(unittest.TestCase):
+    def setUp(self):
+        self.source = paths.MEDIA_DIR / "attributes-original"
+        self.candidate = paths.MEDIA_DIR / "attributes-candidate"
+        self.source.write_bytes(b"fixture")
+        self.candidate.write_bytes(b"new")
+        for file in (self.source, self.candidate):
+            self.addCleanup(file.unlink, missing_ok=True)
+
+    @unittest.skipUnless(os.name == "nt" or sys.platform == "linux", "supported filesystem attribute API")
+    def test_regular_files_keep_candidate_modification_time(self):
+        os.utime(self.source, (946684800, 946684800))
+        stamp = self.candidate.stat().st_mtime_ns
+        self.assertTrue(lossy_attributes.prepare_replacement(self.source, self.candidate))
+        self.assertEqual(self.candidate.stat().st_mtime_ns, stamp)
+        self.assertFalse(lossy_attributes.prepare_replacement(self.source, self.source))
+
+    @unittest.skipUnless(os.name == "nt", "Windows named stream")
+    def test_named_stream_skips_file_and_keeps_original_zone(self):
+        stream = str(self.source) + ":Zone.Identifier"
+        with open(stream, "wb") as f:
+            f.write(b"[ZoneTransfer]\r\nZoneId=3")
+        self.assertFalse(lossy_attributes.prepare_replacement(self.source, self.candidate))
+        with open(stream, "rb") as f:
+            self.assertIn(b"ZoneId=3", f.read())
+
+    @unittest.skipUnless(os.name == "nt", "Windows DACL")
+    def test_custom_file_dacl_is_copied_before_replacement(self):
+        subprocess.run(["icacls", str(self.source), "/inheritance:d"],
+                       stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(["icacls", str(self.source), "/grant:r", "*S-1-5-32-545:(R)"],
+                       stdout=subprocess.DEVNULL, check=True)
+        original = lossy_attributes._security_descriptor(str(self.source)).raw
+        if original == lossy_attributes._security_descriptor(str(self.candidate)).raw:
+            self.skipTest("fixture filesystem virtualizes custom DACLs")
+        self.assertTrue(lossy_attributes.prepare_replacement(self.source, self.candidate))
+        self.assertEqual(lossy_attributes._security_descriptor(str(self.candidate)).raw, original)
+
+
+class ImageCandidates(unittest.TestCase):
+    def setUp(self):
+        self.target = paths.MEDIA_DIR / "candidate.part"
+        self.addCleanup(self.target.unlink, missing_ok=True)
+        self.image = Image.frombytes("RGB", (480, 360), random.Random(17).randbytes(480 * 360 * 3))
+        self.addCleanup(self.image.close)
+
+    def test_jpeg_preserves_orientation_and_metadata_and_source(self):
+        source = paths.MEDIA_DIR / "metadata.jpg"
+        exif = Image.Exif()
+        exif[274] = 6
+        self.image.save(source, quality=98, exif=exif, icc_profile=b"synthetic-profile", dpi=(120, 120))
+        original = source.read_bytes()
+        self.assertTrue(codec.encode_candidate(source, self.target))
+        self.assertLessEqual(self.target.stat().st_size, len(original) * .9)
+        self.assertEqual(source.read_bytes(), original)
+        with Image.open(self.target) as result:
+            self.assertEqual(result.size, self.image.size)
+            self.assertEqual(result.getexif()[274], 6)
+            self.assertEqual(result.info["icc_profile"], b"synthetic-profile")
+            self.assertEqual(result.info["dpi"], (120, 120))
+
+    def test_png_and_webp_keep_alpha_and_text(self):
+        rgba = self.image.convert("RGBA")
+        self.addCleanup(rgba.close)
+        rng = random.Random(19)
+        with Image.frombytes("L", rgba.size, rng.randbytes(rgba.width * rgba.height)) as alpha:
+            rgba.putalpha(alpha)
+        for fmt in ("PNG", "WEBP"):
+            with self.subTest(fmt=fmt):
+                source = paths.MEDIA_DIR / ("transparent." + fmt.lower())
+                if fmt == "PNG":
+                    text = PngImagePlugin.PngInfo()
+                    text.add_itxt("Title", "合成图片", lang="zh")
+                    rgba.save(source, pnginfo=text, compress_level=0)
+                else:
+                    rgba.save(source, lossless=True, xmp=b"metadata")
+                self.assertTrue(codec.encode_candidate(source, self.target))
+                with Image.open(self.target) as check:
+                    self.assertEqual(check.getchannel("A").tobytes(), rgba.getchannel("A").tobytes())
+                    if fmt == "PNG":
+                        self.assertEqual(str(check.text["Title"]), "合成图片")
+                    else:
+                        self.assertEqual(check.info["xmp"], b"metadata")
+
+    def test_reject_animation_disguised_files_and_no_savings(self):
+        anim = paths.MEDIA_DIR / "animation.png"
+        self.image.save(anim, save_all=True, append_images=[self.image.rotate(180)])
+        self.assertFalse(codec.encode_candidate(anim, self.target))
+        jpeg = paths.MEDIA_DIR / "photo.jpg"
+        self.image.save(jpeg, quality=10)
+        original = jpeg.read_bytes()
+        self.assertFalse(codec.encode_candidate(jpeg, self.target))
+        self.assertEqual(jpeg.read_bytes(), original)
+        self.assertFalse(codec.encode_candidate(jpeg, self.target, lambda: True))
+        with self.assertRaises(ValueError):
+            codec.encode_candidate(jpeg, jpeg)
+        self.image.save(jpeg, "PNG")
+        self.assertFalse(codec.encode_candidate(jpeg, self.target))
+        self.image.save(jpeg, quality=98)
+        with jpeg.open("ab") as f:
+            f.write(b"embedded clip")
+        self.assertFalse(codec.encode_candidate(jpeg, self.target))
+
+    def test_io_failure_leaves_original_intact(self):
+        source = paths.MEDIA_DIR / "intact.jpg"
+        self.image.save(source, quality=99)
+        original = source.read_bytes()
+        with patch.object(Image.Image, "save", side_effect=OSError("write error")):
+            with self.assertRaises(OSError):
+                codec.encode_candidate(source, self.target)
+        self.assertEqual(source.read_bytes(), original)
+
+
+@unittest.skipUnless(paths.find_tool("ffmpeg") and paths.find_tool("ffprobe"), "requires existing ffmpeg and ffprobe")
+class VideoCandidates(unittest.TestCase):
+    def test_h264_keeps_audio_and_timeline_and_skips_multiple_tracks(self):
+        source = paths.MEDIA_DIR / "video.mp4"
+        target = paths.MEDIA_DIR / "video-output.part"
+        tool = paths.find_tool("ffmpeg")
+        command = [tool, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24",
+                   "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "libx264",
+                   "-threads", "1", "-crf", "8", "-c:a", "aac", "-metadata", "title=Fixture",
+                   "-metadata:s:a:0", "language=eng", str(source)]
+        subprocess.run(command, check=True, timeout=30)
+        original = source.read_bytes()
+        self.assertTrue(codec.encode_candidate(source, target))
+        self.assertEqual(source.read_bytes(), original)
+        for file in (source, target):
+            probe = codec._probe(paths.find_tool("ffprobe"), file, lambda: False)
+            self.assertEqual(probe["format"]["tags"]["title"], "Fixture")
+            self.assertEqual([s["codec_name"] for s in probe["streams"]], ["h264", "aac"])
+        def audio(file):
+            return subprocess.check_output([tool, "-v", "error", "-i", str(file),
+                                            "-map", "0:a", "-c", "copy", "-f", "adts", "-"], timeout=30)
+        self.assertEqual(audio(source), audio(target))
+        multi = paths.MEDIA_DIR / "two-audio.mp4"
+        subprocess.run([tool, "-v", "error", "-y", "-i", str(source), "-map", "0", "-map", "0:a",
+                        "-c", "copy", str(multi)], check=True, timeout=30)
+        self.assertFalse(codec.encode_candidate(multi, target))
+
+
+if __name__ == "__main__":
+    unittest.main()

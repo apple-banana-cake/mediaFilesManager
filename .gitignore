@@ -1,0 +1,29 @@
+# Private library, credentials and local configuration
+/data/
+.env
+.env.*
+!.env.example
+
+# Local tools. The source distribution includes only their setup notes.
+/app/bin/*
+!/app/bin/README.txt
+
+# Development environments, test output and packaging
+/.venv/
+/.test_tmp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+*.log.[0-9]*
+/app/build/
+/app/dist/
+/app/*.spec
+/build/
+/dist/
+
+# Local development notes
+/TASK.md
+/TODO.md
+/todolist.md
+/AGENTS.override.md

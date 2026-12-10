@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>当前作品</title><link rel="icon" href="icons/32.png"><link rel="stylesheet" href="work.css"><script defer src="work.js"></script></head>
+<body><main>
+  <header><span id="site">当前作品</span><strong id="state" role="status">正在识别…</strong></header>
+  <h1 id="title">作品预览</h1><p id="authors" hidden></p>
+  <div id="destinations"></div>
+  <section id="selection" hidden>
+    <div class="toolbar"><strong id="total"></strong><button id="all">全选</button><button id="clear">清空选择</button></div>
+    <div id="items" aria-label="可获取的媒体"></div>
+    <nav id="pages" hidden><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></nav>
+  </section>
+  <p id="message" role="status"></p><footer><button id="retry" hidden>重新读取</button><button id="get" hidden>获取所选</button></footer>
+</main></body></html>

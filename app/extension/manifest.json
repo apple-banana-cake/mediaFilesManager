@@ -1,0 +1,89 @@
+{
+  "manifest_version": 3,
+  "name": "媒体文件管理器 · 图片采集",
+  "version": "1.11.1",
+  "minimum_chrome_version": "116",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "description": "从 Pixiv、X、Tenor、TikTok、哔哩哔哩、Rule34.xxx 和 Danbooru 采集当前作品，在本地编辑页确认保存。",
+  "permissions": [
+    "storage",
+    "scripting",
+    "alarms",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "https://www.pixiv.net/*",
+    "https://*.pximg.net/*",
+    "http://127.0.0.1/*",
+    "https://x.com/*",
+    "https://www.x.com/*",
+    "https://pbs.twimg.com/*",
+    "https://video.twimg.com/*",
+    "https://cdn.syndication.twimg.com/*",
+    "https://tenor.com/*",
+    "https://media.tenor.com/*",
+    "https://media1.tenor.com/*",
+    "https://c.tenor.com/*",
+    "https://www.tiktok.com/*",
+    "https://v16-webapp.tiktok.com/*",
+    "https://v16-webapp-prime.tiktok.com/*",
+    "https://v19-webapp-prime.tiktok.com/*",
+    "https://*.tiktokcdn.com/*",
+    "https://www.bilibili.com/*",
+    "https://*.bilivideo.com/*",
+    "https://i0.hdslb.com/*",
+    "https://i1.hdslb.com/*",
+    "https://i2.hdslb.com/*",
+    "https://*.rule34.xxx/*",
+    "https://danbooru.donmai.us/*",
+    "https://cdn.donmai.us/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "options_page": "options.html",
+  "action": {
+    "default_icon": {
+      "16": "icons/16.png",
+      "24": "icons/24.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png"
+    },
+    "default_title": "预览当前作品与入库状态",
+    "default_popup": "work.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*"
+      ],
+      "js": [
+        "discovery.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.pixiv.net/*",
+        "https://x.com/*",
+        "https://www.x.com/*",
+        "https://tenor.com/*",
+        "https://www.tiktok.com/*",
+        "https://www.bilibili.com/*",
+        "https://*.rule34.xxx/*",
+        "https://danbooru.donmai.us/*"
+      ],
+      "js": [
+        "shortcut-keys.js",
+        "capture-shortcut.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}
