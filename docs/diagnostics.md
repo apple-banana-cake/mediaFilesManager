@@ -6,7 +6,7 @@
 
 ## 存储、限制与接口
 
-`app/src/diagnostics.py` 使用标准库 [RotatingFileHandler](https://docs.python.org/3/library/logging.handlers.html#rotatingfilehandler)和有界后台队列，无新依赖。日志位于便携数据目录的 `logs/application.log`，每份2MiB、保留2份轮转备份；后台队列512条，溢出只增加丢弃计数。每事件最多16KiB，超限只保留事件标识；写盘失败保留最多500条内存事件，记录错误而不阻断业务。实例关闭时排空并关闭文件/线程；测试先由test_support隔离路径。
+`app/src/diagnostics.py` 使用标准库 [RotatingFileHandler](https://docs.python.org/3/library/logging.handlers.html#rotatingfilehandler)和有界后台队列，无新依赖。日志位于便携数据目录中，网页版写入 `logs/application.log`，桌面版写入 `logs/desktop/application.log`，每份2MiB、保留2份轮转备份；后台队列512条，溢出只增加丢弃计数。每事件最多16KiB，超限只保留事件标识；写盘失败保留最多500条内存事件，记录错误而不阻断业务。实例关闭时排空并关闭文件/线程；测试先由test_support隔离路径。
 
 记录UTC时间、级别、事件名、任务/采集关联ID、阶段、错误类型和有界指标。启动、任务执行/失败、HTTP拒绝/异常、扩展连接、采集暂存/编辑/保存及网页异常接入同一日志。HTTP只记路径，不记录查询参数和请求正文；不记录Cookie、令牌、认证头、媒体内容或评论正文，已知本机密钥及URL查询参数会脱敏。错误堆栈不采集局部变量。
 

@@ -5,18 +5,34 @@ import re
 from threading import RLock
 
 from . import paths
+from .library_lock import LibraryLock
 
 MEDIA_STORAGE_MODES = ("balanced", "space", "speed")
+MEDIA_ENCODINGS = ("original", "smart", "compact")
+MEDIA_QUALITIES = ("high", "balanced", "small")
+STORAGE_KEYS = ("media_storage_mode", "media_lossy_enabled", "media_encoding", "media_quality", "storage_paused")
+SAFE_ENCODING = {"media_lossy_enabled": False, "media_encoding": "original", "storage_paused": False}
+
+
+def encoding_policy(prefs):
+    # Legacy consent covers same-format compression only.
+    mode = "legacy" if prefs["media_lossy_enabled"] else prefs["media_encoding"]
+    return mode, prefs["media_quality"] if mode == "compact" else "balanced", prefs["storage_paused"]
+
+
 ROAM_TRIGGERS = ("hover", "visible")
 
 DEFAULTS = {
     "floating_enabled": True,
+    "desktop_floating_enabled": True,
     "capture_shortcut": "Shift+Alt+C",
     "bridge_key": "",
     "floating_position": [],
+    "desktop_floating_position": [],
     "import_mode": "ask",
     "media_storage_mode": "balanced",
-    "media_lossy_enabled": False,
+    **SAFE_ENCODING,
+    "media_quality": "balanced",
     "theme": "light",
     "roam_home": True,
     "roam_enabled": True,
@@ -39,6 +55,7 @@ DEFAULTS = {
 
 _cache = None
 _write_lock = RLock()
+_cache_stamp = None
 
 
 def normalize_capture_shortcut(value):
@@ -67,6 +84,8 @@ def _normalize(values) -> dict:
         return data
     for key, allowed in (("import_mode", ("ask", "copy", "move")),
                          ("media_storage_mode", MEDIA_STORAGE_MODES),
+                         ("media_encoding", MEDIA_ENCODINGS),
+                         ("media_quality", MEDIA_QUALITIES),
                          ("roam_trigger", ROAM_TRIGGERS),
                          ("theme", ("light", "dark"))):
         if values.get(key) in allowed:
@@ -77,52 +96,64 @@ def _normalize(values) -> dict:
     for key in ("export_dir", "config_dir"):
         if isinstance(values.get(key), str):
             data[key] = values[key]
-    for key in ("media_lossy_enabled", "export_ask", "roam_home", "roam_enabled", "roam_animation", "roam_audio", "roam_video", "roam_groups",
+    for key in ("media_lossy_enabled", "storage_paused", "export_ask", "roam_home", "roam_enabled", "roam_animation", "roam_audio", "roam_video", "roam_groups",
                 "roam_group_loop", "roam_media_loop", "roam_muted"):
         if type(values.get(key)) is bool:
             data[key] = values[key]
+    if data["media_lossy_enabled"]:
+        data["media_encoding"] = "original"
     for key, low, high in (("roam_volume", 0, 100), ("roam_delay_ms", 0, 5000),
                            ("roam_interval_s", 1, 60)):
         value = values.get(key)
         if type(value) is int and low <= value <= high:
             data[key] = value
     if isinstance(values.get("bridge_key"),str): data["bridge_key"]=values["bridge_key"][:128]
-    if type(values.get("floating_enabled")) is bool: data["floating_enabled"]=values["floating_enabled"]
+    if type(values.get("floating_enabled")) is bool:
+        data["floating_enabled"] = values["floating_enabled"]
+    desktop_ball = values.get("desktop_floating_enabled", data["floating_enabled"])
+    if type(desktop_ball) is bool:
+        data["desktop_floating_enabled"] = desktop_ball
     try:
         data["capture_shortcut"] = normalize_capture_shortcut(values.get("capture_shortcut"))
     except ValueError:
         pass
-    pos=values.get("floating_position")
-    if isinstance(pos,list) and len(pos)==2 and all(type(v) is int and abs(v)<100000 for v in pos): data["floating_position"]=pos
+    for key in ("floating_position", "desktop_floating_position"):
+        pos = values.get(key)
+        if isinstance(pos, list) and len(pos) == 2 and all(type(v) is int and abs(v) < 100000 for v in pos):
+            data[key] = pos
     return data
 
 
 def load(force: bool = False) -> dict:
-    global _cache
-    if _cache is not None and not force:
-        return _cache
-    data = dict(DEFAULTS)
-    try:
-        if paths.SETTINGS_PATH.exists():
-            with open(paths.SETTINGS_PATH, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            data = _normalize(loaded)
-    except (OSError, ValueError):
-        pass
-    _cache = data
-    return data
+    global _cache, _cache_stamp
+    with _write_lock:
+        try:
+            stat = paths.SETTINGS_PATH.stat()
+            stamp = (paths.SETTINGS_PATH, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        except FileNotFoundError:
+            stamp = None
+        if _cache is not None and not force and stamp == _cache_stamp:
+            return _cache
+        try:
+            with paths.SETTINGS_PATH.open(encoding="utf-8") as handle:
+                data = _normalize(json.load(handle))
+        except (OSError, ValueError):
+            data = dict(DEFAULTS)
+        _cache, _cache_stamp = data, stamp
+        return data
+
+
+def _write(data):
+    tmp = paths.SETTINGS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(_normalize(data), ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(paths.SETTINGS_PATH)
+    return load(force=True)
 
 
 def save(data: dict) -> None:
-    global _cache
-    merged = _normalize(data)
-    with _write_lock:
-        paths.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = paths.SETTINGS_PATH.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(merged, f, ensure_ascii=False, indent=2)
-        tmp.replace(paths.SETTINGS_PATH)
-        _cache = merged
+    paths.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with _write_lock, LibraryLock(paths.DATA_DIR / ".settings.lock"):
+        _write(data)
 
 
 def get(key: str, default=None):
@@ -130,9 +161,9 @@ def get(key: str, default=None):
 
 
 def update(changes: dict) -> dict:
-    with _write_lock:
-        save({**load(), **changes})
-        return load()
+    paths.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with _write_lock, LibraryLock(paths.DATA_DIR / ".settings.lock"):
+        return _write({**load(force=True), **changes})
 
 
 def set(key: str, value) -> None:

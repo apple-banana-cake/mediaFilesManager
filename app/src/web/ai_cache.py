@@ -39,12 +39,12 @@ class TagResults:
         self.pending = {}
         self.lock = Lock()
 
-    def resolve(self, key, refresh, predict):
+    def resolve(self, key, refresh, predict, *, validate=None):
         with self.lock:
             pending = self.pending.get(key)
             if pending is None:
                 if not refresh:
-                    result = self.storage.get(key)
+                    result = self.storage.get(key, validate=validate)
                     if result is not None:
                         return result, True
                 self.pending[key] = future = Future()

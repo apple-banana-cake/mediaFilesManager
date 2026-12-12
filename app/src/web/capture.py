@@ -4,6 +4,7 @@ import io
 import json
 import math
 import re
+import secrets
 import struct
 import subprocess
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 from PIL import Image
 from .. import importer, paths
+from . import import_drafts
 
 
 def _social_page(url):
@@ -293,6 +295,35 @@ def _capture_page(source):
     return platform, platform + ':' + identity
 
 
+def phone_work_link(value):
+    """Build only direct HTTPS work URLs. Never navigate to arbitrary shared text."""
+    if not isinstance(value, str) or len(value) > 4096 or re.search(r'[\s\\\x00-\x1f]', value):
+        raise ValueError("请粘贴一条完整的作品链接")
+    url = urlsplit(value)
+    if url.scheme != 'https' or url.netloc.lower() != url.hostname:
+        raise ValueError("请使用 HTTPS 作品详情页链接")
+    host = {'twitter.com': 'x.com', 'www.twitter.com': 'x.com', 'www.x.com': 'x.com',
+            'mobile.twitter.com': 'x.com', 'pixiv.net': 'www.pixiv.net',
+            'www.rule34.xxx': 'rule34.xxx', 'm.bilibili.com': 'www.bilibili.com'}.get(url.hostname, url.hostname)
+    path = url.path.rstrip('/')
+    params = parse_qs(url.query, max_num_fields=100)
+    query = ''
+    if host == 'rule34.xxx':
+        if params.get('page') != ['post'] or params.get('s') != ['view']:
+            raise ValueError("请使用单帖详情链接")
+        query = '?page=post&s=view&id=' + params.get('id', [''])[0]
+    elif host == 'www.bilibili.com' and path.startswith('/video/') and 'p' in params:
+        query = '?p=' + params['p'][0]
+    elif host == 'x.com':
+        path = re.sub(r'/(?:photo|video)/[0-9]+$', '', path)
+    elif host == 'tenor.com':
+        if not re.fullmatch(r'/[A-Za-z0-9_%./-]+', path) or '..' in path:
+            raise ValueError("请使用 Tenor 动图详情链接")
+    clean = 'https://' + host + path + query
+    _, key = _capture_page(clean)
+    return clean, key
+
+
 def _work_selection(body, count):
     total = body.get('work_total', count)
     positions = body.get('work_positions', list(range(1, count + 1)))
@@ -304,6 +335,42 @@ def _work_selection(body, count):
 
 
 class CaptureService:
+    def request_phone_link(self, device, value):
+        url, key = phone_work_link(value)
+        with self.lock:
+            version = self.bridge_diagnostic.get('extension_version', '')
+            if (self.bridge_queue is None or not re.fullmatch(r'\d+\.\d+\.\d+', version)
+                    or tuple(map(int, version.split('.'))) < (1, 16, 0)):
+                raise ValueError("请在电脑 Chrome 启用并重新加载 1.16.0 或更新版采集扩展")
+            cutoff = time.monotonic() - 1800
+            self.phone_links = {k: job for k, job in self.phone_links.items() if job['started'] >= cutoff}
+            if self.phone_link_status(device).get('pending'):
+                raise ValueError("上一个链接仍在获取，请稍后再试")
+            ticket = secrets.token_hex(16)
+            self.send_bridge('phone_link', url=url, ticket=ticket)
+            self.phone_links[device] = dict(ticket=ticket, key=key, started=time.monotonic(),
+                                            pending=True, message='正在电脑 Chrome 打开作品…')
+            return self.phone_link_status(device)
+
+    def phone_link_status(self, device):
+        with self.lock:
+            job = self.phone_links.get(device)
+            if not job:
+                return {}
+            if job['pending'] and time.monotonic() - job['started'] > (1800 if job.get('received') else 90):
+                job.update(pending=False, message='获取超时，请检查电脑扩展和待导入列表后重试。')
+            return dict(pending=job['pending'], message=job['message'])
+
+    def phone_link_event(self, ticket, event):
+        messages = {'reading': '正在读取作品并下载原件…', 'draft': '已有待导入草稿，可在列表中接手。',
+                    'saved': '此作品已入库，可在媒体库查看。', 'partial': '部分媒体已入库，请在电脑扩展中选择剩余项。',
+                    'busy': '电脑正在获取其他作品，请稍后重试。', 'ready': '获取完成，请在电脑待导入列表中打开。',
+                    'failed': '未能获取，请检查作品链接、电脑端登录和网络后重试。'}
+        with self.lock:
+            for job in self.phone_links.values():
+                if job['ticket'] == ticket and job['pending'] and event in messages:
+                    job.update(message=messages[event], pending=event == 'reading', received=True)
+
     def work_status(self, body):
         source = body.get('source_url')
         _, key = _capture_page(source)
@@ -468,7 +535,15 @@ class CaptureService:
         trace=str(body.get('capture_id',''))[:50]
         self.diagnostics.event('capture.prepared',capture_id=trace,site=platform.lower(),metrics=dict(assets=len(checked),published_at=bool(row.get('published_at'))))
         with self.lock:
+            ticket = body.get('phone_ticket')
+            if ticket:
+                job = next((j for j in self.phone_links.values() if j['ticket'] == ticket and j['pending']), None)
+                if not job or job['key'] != work_key or job.get('claimed'):
+                    raise ValueError("作品与手机请求不符或请求已结束")
             result = self.upload_start()
+            if ticket:
+                job['claimed'] = True
+                self.uploads[result['upload_id']]['phone_ticket'] = ticket
             self.uploads[result['upload_id']].update(work_key=work_key, work_total=work_total, work_positions=positions, capture=row, capture_site=platform.lower(), capture_id=trace, assets=checked, animation=animation, require_animated_gif=bool(tenor or direct_ugoira_gif), state='capturing')
         return {**result, 'files': [a['filename'] for a in checked]}
 
@@ -494,7 +569,7 @@ class CaptureService:
             files = [upload['root'] / a['filename'] for a in upload['assets']]
             if upload['state'] != 'capturing' or len(upload['files']) != len(files) or any(not f.is_file() for f in files):
                 raise ValueError('作品资源尚未接收完整')
-            open_editor = not any(
+            open_editor = not upload.get('phone_ticket') and not any(
                 other is not upload and (
                     other['state'] in ('processing', 'importing')
                     or (other['state'] == 'uploading' and bool(other['files']))
@@ -594,9 +669,14 @@ class CaptureService:
                     upload['animation_files'] = animations
                     upload['capture_files'] = tuple(files)
                     upload['files'] = files
+                    import_drafts.save_members(upload)
+                    upload['sealed'] = True
                     upload['state'] = 'uploading'
                     upload['pending_capture'] = True
                     upload['capture_auto_open'] = open_editor
+                    if upload.get('phone_ticket'):
+                        upload['manual_claim'] = True
+                        self.phone_link_event(upload['phone_ticket'], 'ready')
                     self.bridge_error = ''
             except Exception as exc:
                 with self.lock:
@@ -620,7 +700,7 @@ class CaptureService:
                     raise
             with self.lock:
                 try:
-                    task = self.submit('处理采集作品', work)
+                    task = self.submit('处理采集作品', work, private=True)
                 except Exception:
                     upload['state'] = 'capturing'
                     raise

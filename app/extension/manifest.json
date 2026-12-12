@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "媒体文件管理器 · 图片采集",
-  "version": "1.11.1",
+  "version": "1.16.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwnUEh5hMJi+KmQsRNW2PD14B6xyAnzTKSYzcdIZePd7iehFp4gzRGcMrJ8O80jO53KFIksRhtebi99iRY1pUsHd+9x4sypb3sREAl9pNgrDZGtTE7wo9Tbp/xmhpXGntVypZnT6jWu3QC0pqenjbqTlSC5W7EWE6qzlGECrug/kbl1/fDsBscID4Tu+TeUj8HCqqNUmpAUJZ3bFvIn49xiBRoWCIf+p0b00COUrf79/DB5iYvFQuKALHh25jBf/J2/KCHlYO0aUB0DeazrVUCyn0qWkarD9sCqQ23vQDoXBed5OCFhF7dwGKp2T0Ox+91H5StaXc97gB3gUylVhs+QIDAQAB",
   "minimum_chrome_version": "116",
   "icons": {
     "16": "icons/16.png",
@@ -12,6 +13,7 @@
   "description": "从 Pixiv、X、Tenor、TikTok、哔哩哔哩、Rule34.xxx 和 Danbooru 采集当前作品，在本地编辑页确认保存。",
   "permissions": [
     "storage",
+    "contextMenus",
     "scripting",
     "alarms",
     "declarativeNetRequestWithHostAccess"
@@ -55,8 +57,7 @@
       "32": "icons/32.png",
       "48": "icons/48.png"
     },
-    "default_title": "预览当前作品与入库状态",
-    "default_popup": "work.html"
+    "default_title": "获取当前作品，右键可选择媒体和接收端"
   },
   "content_scripts": [
     {
@@ -66,7 +67,7 @@
       "js": [
         "discovery.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_end"
     },
     {
       "matches": [

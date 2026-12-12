@@ -238,6 +238,140 @@ class WebUI(unittest.TestCase):
             shot=shot.copy(*rect)
         self.assertTrue(shot.save(os.path.join(directory,name+'.webp'),'WEBP',95))
 
+    def test_mobile_pairing_and_android_import_ui(self):
+        """Render the APK assets at phone width with synthetic device and picker responses."""
+        from src.web.server import Handler
+        from pathlib import Path
+        assets = Path(__file__).resolve().parents[1] / 'android/assets'
+        uid = 'a' * 32
+        remote = 'pc-' + 'c' * 32
+        inbox = dict(drafts=[],link={})
+        calls = []
+        original = Handler.dispatch
+        state = dict(address='192.168.1.20:8875', paired=True, count=0, size=0, scope={}, drafts=[])
+        computer = dict(addresses=['192.168.1.20'], address='192.168.1.20', enabled=True, port=8875,
+                        code='', devices=[dict(id='00ab12cd',name='安卓平板')],error='')
+        def dispatch(handler, write):
+            path = handler.path.split('?')[0]
+            if path in ('/phone.js','/phone.css','/phone.html'):
+                return handler.file(assets / path[1:])
+            if path.startswith('/staged/'):
+                return handler.file(paths.MEDIA_DIR / 'single.png')
+            if path.startswith(('/phone/', '/api/phone/')) or path in ('/api/editor/upload','/api/editor/draft','/api/editor/handoff',
+                    '/api/editor/save','/api/mobile','/api/upload/start','/api/upload/file'):
+                data = json.loads(handler.rfile.read(int(handler.headers.get('Content-Length',0))) or b'{}')
+                calls.append((path,data))
+                if path == '/api/mobile':
+                    if data.get('action') == 'pair':
+                        computer['code'] = '0123456789ABCDEF0123'
+                    return handler.json(computer)
+                if path == '/phone/state': return handler.json(state)
+                if path == '/phone/shared': state['shared']=''
+                if path == '/api/phone/drafts': return handler.json(inbox)
+                if path == '/api/phone/link':
+                    inbox.update(drafts=[dict(id=remote,name='春日画集',count=1,busy=False)],
+                                 link=dict(message='获取完成，请在电脑待导入列表中打开。',pending=False))
+                    return handler.json(inbox['link'])
+                if path == '/api/editor/handoff':
+                    return handler.json(dict(pending=True))
+                if path == '/phone/page': return handler.json(dict(items=[]))
+                if path == '/phone/scope': state['scope']=data
+                if path == '/api/editor/upload':
+                    return handler.json(dict(items=[dict(file='春日.png',original_name='春日.png',
+                        alias='',tags=[],authors=[],links=[],media_type='image')],group_mode='individual'))
+                if path == '/api/editor/save':
+                    return handler.json(dict(finished=dict(status='completed',result=dict(imported=[1]))))
+                return handler.json({})
+            return original(handler,write)
+        with patch.object(Handler,'dispatch',dispatch):
+            self.js("location.hash='#settings'")
+            self.wait_js("document.querySelector('[data-phone=pair]')")
+            self.js("document.querySelector('[data-phone=pair]').click()")
+            self.wait_js("document.querySelector('.phone-code')")
+            self.js("document.querySelector('.phone-settings').scrollIntoView({block:'end'})")
+            QTest.qWait(350)
+            self.layout_guide_shot('phoneConnect-1','.phone-settings')
+            self.profile.setHttpUserAgent(self.profile.httpUserAgent()+' MediaFilesManagerAndroid/1')
+            self.view.resize(390,844)
+            self.page.setUrl(QUrl(self.url+'phone.html#home'))
+            self.wait_js("document.querySelector('#light.on')")
+            self.js("window.scrollTo(0,100)")
+            self.wait_js("document.documentElement.dataset.mfmScroll==='moving'")
+            self.assertEqual(self.js("return getComputedStyle(document.documentElement,'::-webkit-scrollbar').width"),"4px")
+            self.wait_js("!document.documentElement.dataset.mfmScroll")
+            self.js("window.scrollTo(0,0)")
+            self.js("document.querySelector('#change').click()")
+            self.layout_guide_shot('phoneConnect-2')
+            self.js("document.querySelector('#change').click();document.querySelector('#configure').click()")
+            self.wait_js("document.querySelector('#matches button')")
+            self.js("document.querySelector('#favorites').click();document.querySelector('#matches button').click()")
+            self.wait_js("document.querySelector('#chosen button')")
+            self.js("document.querySelector('#scope').scrollIntoView({block:'center'})")
+            self.layout_guide_shot('phoneOffline-1')
+            self.js("document.querySelector('#scope .solid').click()")
+            self.wait_js("document.querySelector('#scope').hidden")
+            self.assertTrue(state['scope']['favorites'] and state['scope']['tags'])
+            state.update(shared='https://www.pixiv.net/artworks/151737034',
+                         drafts=[dict(id=uid,name='春日.png',count=1,busy=False)])
+            self.js("window.phoneShared()")
+            self.wait_js("document.querySelector('#work').value.includes('pixiv.net')")
+            self.layout_guide_shot('phoneLinks-1','#inbox')
+            self.js("document.querySelector('#fetchWork').click()")
+            self.wait_js("document.querySelector('#remoteDrafts button')")
+            self.assertIn(('/api/phone/link',{'url':'https://www.pixiv.net/artworks/151737034'}),calls)
+            self.assertTrue(self.js("return document.documentElement.scrollWidth<=innerWidth"))
+            self.js("document.querySelector('#inbox').scrollIntoView()")
+            self.layout_guide_shot('phoneLinks-2')
+            self.js("document.querySelector('#remoteDrafts button').click()")
+            self.wait_js("document.querySelector('[data-editor=handoff]')?.textContent==='交回电脑'")
+            self.assertTrue(self.js("return !!document.querySelector('#editor-ai-tool')"))
+            self.js("document.querySelector('[data-editor=handoff]').click()")
+            self.wait_js("document.querySelector('#modal').open && document.querySelector('#modal-submit').textContent==='交回电脑'")
+            self.layout_guide_shot('phoneHandoff-2','#modal')
+            self.js("document.querySelector('#modal-submit').click()")
+            self.wait_js("location.hash==='#library'")
+            self.assertIn(('/api/editor/handoff',{'upload_id':remote}),calls)
+            self.page.setUrl(QUrl(self.url+'phone.html#home'))
+            self.wait_js("document.querySelector('#light.on') && !document.querySelector('#enter').disabled")
+            self.js("document.querySelector('#enter').click()")
+            self.wait_js("document.documentElement?.classList.contains('android') && document.querySelector('.media-card')")
+            self.assertTrue(self.js("return document.documentElement.scrollWidth<=innerWidth"))
+            self.js("document.querySelector('#phone-open').click()")
+            self.wait_js("document.querySelector('#phone-menu').open && document.querySelector('[data-route=settings] .nav-text').offsetWidth")
+            self.layout_guide_shot('phoneLibrary-1')
+            self.js("document.querySelector('[data-route=settings]').click()")
+            self.wait_js("document.querySelector('.playback-fields')")
+            self.assertFalse(self.js("return !!document.querySelector('#floating-enabled,#ai-settings,[data-action=shutdown],.phone-settings')"))
+            self.js("location.hash='#library'")
+            self.wait_js("!document.querySelector('#library-view').hidden")
+            self.js(f"""document.querySelector('.media-card[data-id="{self.single}"] .card-preview').click()""")
+            self.wait_js("document.querySelector('#detail').open && document.querySelector('[data-action=phone-save]')")
+            self.js("document.querySelector('[data-action=phone-save]').click()")
+            self.wait_js("document.querySelector('#toast').textContent.includes('离线保存范围')")
+            self.assertIn(self.single,state['scope']['items'])
+            self.js("document.querySelector('[data-action=detail-close]').click()")
+            self.wait_js("!document.querySelector('#detail').open")
+            self.js("document.querySelector('#import').click()")
+            self.wait_js("document.querySelector('[data-action=phone-files]')")
+            self.layout_guide_shot('phoneImport-1','#modal')
+            self.js("document.querySelector('[data-action=phone-album]').click()")
+            self.wait_js("!document.querySelector('#modal').open")
+            self.js(f"window.phonePicked('{uid}')")
+            self.wait_js("document.querySelector('#editor-save') && document.querySelector('.editor-preview img')?.naturalWidth")
+            self.js("document.querySelector('[data-editor=handoff]').click()")
+            self.wait_js("document.querySelector('#modal').open && document.querySelector('#modal-submit').textContent==='传到电脑待导入'")
+            self.layout_guide_shot('phoneHandoff-1','#modal')
+            self.js("document.querySelector('#modal-cancel').click()")
+            self.wait_js("!document.querySelector('#modal').open")
+            self.js("document.querySelector('#editor-save').click()")
+            self.wait_js("document.querySelector('#modal').open && document.querySelector('#modal-submit').textContent==='确认导入'")
+            self.layout_guide_shot('phoneImport-2','#modal')
+            self.assertFalse(any(path in ('/api/upload/start','/api/upload/file','/api/editor/save') for path,_ in calls))
+            self.assertIn(('/phone/pick',{'album':True}),calls)
+            self.js("document.querySelector('#modal-submit').click()")
+            self.wait_js("location.hash==='#library'")
+            self.assertEqual([v['upload_id'] for path,v in calls if path=='/api/editor/save'],[uid])
+
     def capture_editor_guide(self, mode='ai', directory_var='MFM_AI_GUIDE_DIR'):
         directory = os.environ.get(directory_var)
         if not directory:
@@ -428,13 +562,13 @@ class WebUI(unittest.TestCase):
             first_page='[data-tag-action=page][data-page="0"]:not(:disabled)'
             if self.js(f"return !!document.querySelector('{first_page}')"):
                 click(first_page)
-        proposals=[dict(id=tags[0],action='merge',target_id=tags[1],reason='名称含义相同'),
-                   dict(id=tags[2],action='rename',name='格温(英雄联盟)',reason='同类名称 Gwen(LoL) 指向《英雄联盟》，可区分同名角色。'),
-                   dict(id=tags[1],action='move',category='天气',reason='按天气特征归类'),
-                   dict(id=tags[3],action='split',parts=[dict(name='雪夜',category='场景'),dict(name='街道',category='场景')],
-                        reason='分别保留天气情境与地点，方便独立检索')]
+        proposals=[['merge',tags[0],tags[1],'名称含义相同'],
+                   ['rename',tags[2],'格温(英雄联盟)','同类名称 Gwen(LoL) 指向《英雄联盟》，可区分同名角色。'],
+                   ['move',tags[1],'天气','按天气特征归类'],
+                   ['split',tags[3],[['雪夜','场景'],['街道','场景']],'分别保留天气情境与地点，方便独立检索']]
         def simulate(profile,*args,**kwargs):
-            output=json.dumps(dict(suggestions=proposals),ensure_ascii=False,indent=2)
+            profile["token_counts"].update(input=1600,cached=1024,output=80,reasoning=24)
+            output=json.dumps(dict(suggestions=proposals),ensure_ascii=False,separators=(',',':'))
             profile['activity']('summary','已对照标签名称、所属分类和同类名称。')
             profile['activity']('output',output)
             return output
@@ -448,10 +582,11 @@ class WebUI(unittest.TestCase):
             self.js("const m=document.querySelector('#tag-ai-model');m.value='text-demo';m.dispatchEvent(new Event('change',{bubbles:true}));")
             click('#modal-submit')
             self.wait_js("document.querySelectorAll('[data-org-row]').length===4")
+            self.assertIn('60.95%',self.js("return document.querySelector('#org-events').textContent"))
             self.assertEqual(model.call_args.args[0]['model'],'text-demo')
             self.assertEqual(store.public()[0]['model'],'vision')
             self.assertIsNone(model.call_args.args[2])
-            self.assertEqual({t['id'] for t in json.loads(model.call_args.args[1].split('Input data:\n')[1])['tags']},set(tags))
+            self.assertEqual({t[0] for t in json.loads(model.call_args.args[1].split('Input data:\n')[1])['tags']},set(tags))
             self.assertEqual(self.js('''
                 const row=document.querySelector('[data-org-row="1"]').closest('article');
                 return [...row.querySelectorAll('.org-field')].map(f=>[f.firstElementChild.textContent,f.lastElementChild.textContent]);
@@ -515,13 +650,13 @@ class WebUI(unittest.TestCase):
         self.js("document.querySelector('[data-tag-action=ai-organize]').click()")
         self.wait_js("document.querySelector('#tag-ai-profile')?.disabled===false")
         self.assertEqual(self.js("return document.querySelector('#tag-ai-scope').value"),'all')
+        self.assertEqual(self.js("return document.querySelector('#tag-ai-effort').value"),'economy')
         seen=set()
         def model(profile,prompt,jpeg,**kwargs):
             self.assertIsNone(jpeg)
             data=json.loads(prompt.split("Input data:\n")[1])
-            seen.update(t['id'] for t in data['tags'])
-            return json.dumps(dict(suggestions=[dict(id=t["id"],action="move",category="测试分类",reason="分类")
-                                               for t in data["tags"][:80]]))
+            seen.update(t[0] for t in data['tags'])
+            return json.dumps(dict(suggestions=[["move",[t[0] for t in data["tags"][:80]],"测试分类","分类"]]))
         with patch.object(ai_api,'generate',side_effect=model) as inference:
             self.js("document.querySelector('#modal-submit').click()")
             self.wait_js("document.querySelectorAll('[data-org-row]').length===60")
@@ -535,6 +670,20 @@ class WebUI(unittest.TestCase):
         self.js("document.querySelector('#org-exit').click()")
         self.answer_dialog()
         self.wait_js("document.body.dataset.page==='manage'")
+        with patch.object(ai_api,'generate',side_effect=model) as inference:
+            for force in (False,True):
+                self.js("document.querySelector('[data-tag-action=ai-organize]').click()")
+                self.wait_js("document.querySelector('#tag-ai-profile')?.disabled===false")
+                if force:
+                    self.js("document.querySelector('#tag-ai-force').click()")
+                self.js("document.querySelector('#modal-submit').click()")
+                self.wait_js("document.querySelectorAll('[data-org-row]').length===60")
+                self.assertEqual(inference.call_count,int(force))
+                self.assertEqual(self.js("return document.querySelector('#org-events').textContent.includes('复用本地')"),not force)
+                self.assertEqual(self.js("return document.querySelector('#org-events').textContent.includes('等待模型回复')"),force)
+                self.js("document.querySelector('#org-exit').click()")
+                self.answer_dialog()
+                self.wait_js("document.body.dataset.page==='manage'")
         self.js("document.querySelector('#tags-select-page').click();"
                 "document.querySelector('[data-tag-action=page][data-page-step=\"1\"]').click();document.querySelector('#tags-select-page').click()")
         self.js("document.querySelector('[data-tag-action=ai-organize]').click()")
@@ -703,7 +852,8 @@ class WebUI(unittest.TestCase):
             self.js("document.querySelector('[data-ai-op=run]').click()")
             self.wait_js("document.querySelectorAll('.ai-proposal').length===2")
             data=json.loads(model.call_args.args[1].split("Input data:\n")[1])
-            self.assertCountEqual(data['current'],[["燕子",""],["鸽子",""]])
+            self.assertCountEqual([row[1:] for row in data['current']],[["燕子",""],["鸽子",""]])
+            self.assertEqual(len({row[0] for row in data['current']}),2)
             self.assertNotIn('燕子',model.call_args.kwargs['prefix'])
             self.capture_editor_guide('draft-tags','MFM_DRAFT_TAG_GUIDE_DIR')
         self.js("document.querySelector('[data-proposal]').click()")
@@ -797,7 +947,7 @@ class WebUI(unittest.TestCase):
             work = json.loads(model.call_args.args[1].split("Input data:\n")[1])
             words = {i:name for i,name,_ in json.loads(rules.split("Library data:\n")[1])["tags"] + work["extra"]}
             self.assertTrue({"自行车","bicycle","山地自行车"} <= {words[i] for i in work["current"]})
-            self.assertIn('"action":"remove","name":"bicycle","target":"自行车"', rules)
+            self.assertIn('["remove",7,2,"中英同义"]', rules)
         click('.ai-proposal')
         self.assertIn('本件保留「自行车」', self.js("return document.querySelector('.ai-pick-detail').textContent"))
         if directory := os.environ.get('MFM_DUPLICATE_GUIDE_DIR'):
@@ -914,11 +1064,13 @@ class WebUI(unittest.TestCase):
             self.assertTrue(self.js("""const panel=document.querySelector('#ai-editor'), list=document.querySelector('#editor-item-list');
                 return panel.scrollWidth<=panel.clientWidth+1 && Math.abs(panel.getBoundingClientRect().right-list.getBoundingClientRect().right)<=1;"""))
         click('[data-model="vision-three"]')
-        self.wait_js("!document.querySelector('[data-ai-effort]').disabled")
+        self.wait_js("!!document.querySelector('[data-ai-effort] option[value=high]')")
+        self.assertEqual(self.js("return document.querySelector('[data-ai-effort]').value"),"economy")
         self.js("const s=document.querySelector('[data-ai-effort]');s.value='high';s.dispatchEvent(new Event('change',{bubbles:true}))")
         click('.ai-picker summary')
         click('[data-model="vision-two"]')
-        self.wait_js("!document.querySelector('[data-ai-op=run]').disabled && document.querySelector('[data-ai-effort]').disabled")
+        self.wait_js("!document.querySelector('[data-ai-op=run]').disabled && document.querySelector('[data-ai-effort]').options.length===2")
+        self.js("const s=document.querySelector('[data-ai-effort]');s.value='';s.dispatchEvent(new Event('change',{bubbles:true}))")
         click('.ai-picker summary')
         click('[data-model="vision-three"]')
         self.wait_js("document.querySelector('[data-ai-effort]')?.value==='high' && !document.querySelector('[data-ai-op=run]').disabled")
@@ -1317,7 +1469,7 @@ class WebUI(unittest.TestCase):
         self.assertTrue(self.js("return !document.querySelector('[data-ai-member]') && !document.querySelector('#editor-ai-tool').open"))
         self.js("document.querySelector('[data-editor=choose-members]').click()")
         self.wait_js("document.querySelector('#editor-ai-tool').open && document.querySelectorAll('[data-ai-member]').length===30")
-        self.wait_js("document.querySelector('[data-ai-effort]')?.disabled===false")
+        self.wait_js("!!document.querySelector('[data-ai-effort] option[value=low]')")
         self.js("const s=document.querySelector('[data-ai-effort]');s.value='low';s.dispatchEvent(new Event('change',{bubbles:true}))")
         self.js("document.querySelector('[data-ai-member]').click();document.querySelector('[data-editor=list-page][data-page=\"1\"]').click()")
         self.wait_js(f"!!document.querySelector('#editor-item-list [data-media-id=\"{self.members[30]}\"]')")
@@ -1469,6 +1621,64 @@ class WebUI(unittest.TestCase):
         self.js("document.querySelector('.guide-pager button:last-child').click()")
         self.wait_js("document.querySelector('figure img').currentSrc.endsWith('/aiConnections-6.webp') && document.querySelector('figure img').naturalWidth>0")
 
+    def test_guide_directory_shortcuts_and_article_jumps(self):
+        self.page.setUrl(QUrl(self.url+'guide.html'))
+        self.wait_js("!!document.querySelector('.guide-index')")
+        self.assertTrue(self.js("""
+            const chapters=guideChapters, links=[...document.querySelectorAll('.guide-index h2 a')];
+            return links.length===chapters.length && links.every((a,i)=>a.hash==='#'+chapters[i].id)
+                && [...document.querySelectorAll('.guide-shortcuts a')].every(a=>
+                    chapters.some(c=>c.recipes.some(r=>a.hash==='#'+r.id)));
+        """))
+        self.js("document.querySelector('.guide-index-heading button').click()")
+        self.assertTrue(self.js("""
+            const links=[...document.querySelectorAll('.guide-index li a')];
+            const ids=guideChapters.flatMap(c=>c.recipes.map(r=>r.id));
+            return links.length===ids.length && links.every((a,i)=>a.hash==='#'+ids[i] && a.offsetWidth);
+        """))
+        self.js("document.querySelector('.guide-index a[href=\"#ai\"]').click()")
+        self.wait_js("!!document.querySelector('.recipe-list a[href=\"#aiUsage\"]')")
+        self.js("document.querySelector('.recipe-list a[href=\"#aiConnections\"]').click()")
+        self.wait_js("!!document.querySelector('article#aiConnections img')?.naturalWidth")
+        self.assertTrue(self.js("""
+            document.querySelector('.guide-jumps button').click();
+            const box=document.querySelector('.guide-stage').getBoundingClientRect();
+            return box.top>document.querySelector('.guide-bar').getBoundingClientRect().bottom
+                && box.top<innerHeight && document.querySelector('.guide-article li strong').textContent.includes('AI 连接');
+        """))
+        self.js("document.querySelector('.guide-related a').click()")
+        self.wait_js("!!document.querySelector('article#aiTagging')")
+        self.assertTrue(self.js("return document.querySelector('.guide-toc [aria-current]').hash==='#aiTagging'"))
+        self.view.resize(320,700)
+        self.wait_js("innerWidth===320 && !document.querySelector('#guide-outline').open")
+        self.js("document.body.classList.add('dark');document.querySelector('.guide-brand').click()")
+        self.wait_js("!!document.querySelector('.guide-index')")
+        self.assertTrue(self.js("return document.documentElement.scrollWidth<=innerWidth"))
+
+    def test_guide_finds_everyday_questions_and_restores_search(self):
+        self.page.setUrl(QUrl(self.url+'guide.html'))
+        self.wait_js("!!document.querySelector('.guide-index')")
+        QTest.keyClick(self.view.focusProxy(), Qt.Key.Key_Slash)
+        self.wait_js("document.activeElement.id==='guide-query'")
+        for words,topic in [('插件怎么安装','extension'),('照片去重','similar'),('误删怎么恢复','recovery'),
+                            ('图片不见了','pathScan'),('AI费用太高','aiUsage'),('ai 怎么省钱','aiUsage'),
+                            ('作者别名','authorAliases'),('标签合并','merge'),('怎么批量修改标签','bulk'),
+                            ('Danbooru Ugoira','danbooru'),('宝可梦','aiTagging')]:
+            with self.subTest(words=words):
+                self.js("const q=document.querySelector('#guide-query');q.value="+json.dumps(words)+
+                        ";q.dispatchEvent(new Event('input',{bubbles:true}))")
+                self.assertEqual(self.js("return document.querySelector('.recipe-list a')?.hash"),'#'+topic)
+        self.assertIn('宝可梦',self.js("return document.querySelector('.recipe-list mark').textContent"))
+        self.js("document.querySelector('.recipe-list a').click()")
+        self.wait_js("document.querySelector('.guide-questions details[open]')?.textContent.includes('宝可梦')")
+        self.js("document.querySelector('.guide-return').click()")
+        self.wait_js("location.hash.startsWith('#search=') && document.querySelector('#guide-query').value==='宝可梦'")
+        self.js("document.querySelector('.recipe-list a').click()")
+        self.wait_js("!!document.querySelector('.guide-return')")
+        self.js("location.hash='search='+encodeURIComponent('<no-such-result>')")
+        self.wait_js("!!document.querySelector('.guide-all') && !document.querySelector('.recipe-list')")
+        self.assertTrue(self.js("return !document.querySelector('no-such-result') && !!document.querySelector('.guide-shortcuts a')"))
+
     def test_capture_guide_lists_each_site_and_searches_media_formats(self):
         self.page.setUrl(QUrl(self.url+'guide.html#extensionWork'))
         self.wait_js("document.querySelectorAll('#extensionWork h3').length===7")
@@ -1569,6 +1779,85 @@ class WebUI(unittest.TestCase):
         self.assertTrue(self.js(f"return location.hash.includes('{first['upload_id']}')"))
         self.capture_editor_guide('capture-notice', 'MFM_CAPTURE_NOTICE_GUIDE_DIR')
 
+    def test_peer_settings_sync_preserves_unsaved_connection_and_shortcut(self):
+        from src import settings
+        self.addCleanup(settings.save, dict(settings.load()))
+        peer = Database(self.db.path)
+        self.addCleanup(peer.close)
+        desktop = LibraryService(peer, runtime_mode="desktop")
+        self.addCleanup(desktop.close)
+        self.js("document.querySelector('[data-route=settings]').click()")
+        self.wait_js("document.querySelector('#ai-new')?.disabled===false")
+        self.js("""
+            document.querySelector('#ai-new').click();
+            window.formField=document.querySelector('#ai-name');
+            formField.value='unsaved name';
+            formField.dispatchEvent(new Event('input',{bubbles:true}));
+            document.querySelector('#capture-shortcut').value='Alt+K';
+            document.activeElement.blur();
+        """)
+        dark = settings.get("theme") != "dark"
+        volume = 23 if settings.get("roam_volume") != 23 else 37
+        desktop.post("/api/settings", {"theme": "dark" if dark else "light", "roam_volume": volume})
+        self.wait_js(f"document.body.classList.contains('dark')==={json.dumps(dark)} && "
+                     f"document.querySelector('[name=roam_volume]').value==='{volume}'")
+        self.assertTrue(self.js("return formField.isConnected && formField.value==='unsaved name' && "
+                                "document.querySelector('#capture-shortcut').value==='Alt+K'"))
+
+    def test_peer_tag_updates_filter_options(self):
+        peer = Database(self.db.path)
+        self.addCleanup(peer.close)
+        tid = peer.add_tag("new peer label")
+        self.addCleanup(peer.delete_tag, tid)
+        self.wait_js(f"document.querySelector('#filter-tags option[value=\"{tid}\"]')?.textContent.includes('new peer label')")
+
+    def test_large_filter_keeps_native_choices_and_limits_popup_rows(self):
+        self.js("""
+            document.querySelector('#filters-toggle').click();
+            window.tagFilter=document.querySelector('#filter-tags');
+            window.originalTag=tagFilter.options[0];
+            tagFilter.nextElementSibling.querySelector('button').click();
+        """)
+        self.wait_js("document.querySelector('.select-scroll-popup [role=option]')")
+        self.assertLessEqual(self.js("return document.querySelectorAll('.select-popup [role=option]').length"), 20)
+        self.js("""
+            const field=document.querySelector('.select-popup input');
+            for (const key of ['End','Enter','Home','Enter'])
+              field.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
+        """)
+        self.wait_js("tagFilter.selectedOptions.length===2 && location.hash.includes('tag_ids') && "
+                     "!document.querySelector('.select-popup') && !document.querySelector('#media-grid[aria-busy]')")
+        self.assertTrue(self.js("return tagFilter.options[0]===originalTag && originalTag.selected && "
+                                "tagFilter.options[tagFilter.options.length-1].selected"))
+        self.js("""
+            tagFilter.nextElementSibling.querySelector('button').click();
+            const field=document.querySelector('.select-popup input');
+            field.value='tag 072';field.dispatchEvent(new Event('input',{bubbles:true}));
+        """)
+        self.wait_js("document.querySelectorAll('.select-popup [role=option]').length===1")
+        self.js("document.querySelector('.select-popup [role=option]').click()")
+        self.wait_js("tagFilter.selectedOptions.length===3 && !document.querySelector('.select-popup')")
+        self.js("tagFilter.nextElementSibling.querySelector('button').click()")
+        self.wait_js("document.querySelector('.select-popup [aria-selected=true]')")
+        self.assertGreaterEqual(self.js("return tagFilter.options.length"), 145)
+
+    def test_task_failure_details_and_similarity_load_on_demand(self):
+        task_id = self.service.submit("failure list", lambda *_: dict(
+            imported=[1,2], duplicates=[3], failed=[["<em>fixture</em>", "reason"]]), private=True)["task_id"]
+        similar = self.service.submit("similarity", lambda *_: {"groups":[[
+            {"id": self.single, "original_name": "sample"}]]}, private=True)["task_id"]
+        self.js("document.querySelector('[data-route=tasks]').click()")
+        selector = f'details[data-failures="{task_id}"]'
+        self.wait_js(f"document.querySelector('{selector}')")
+        self.js(f"window.failures=document.querySelector('{selector}'); failures.querySelector('summary').click()")
+        self.wait_js("failures.textContent.includes('<em>fixture</em>：reason')")
+        self.assertFalse(self.js("return !!failures.querySelector('em')"))
+        self.service.submit("another task", lambda *_: {}, private=True)
+        self.wait_js("document.querySelector('#task-list').textContent.includes('another task')")
+        self.assertTrue(self.js("return failures.open && failures.isConnected"))
+        self.js(f"document.querySelector('[data-action=similar-results][data-id=\"{similar}\"]').click()")
+        self.wait_js("document.querySelector('#modal[open] .similar-item')?.textContent.includes('sample')")
+
     def test_idle_tab_refreshes_after_detail_save(self):
         before = self.db.annotation_snapshot([self.single])
         self.addCleanup(self.db.restore_annotations, before)
@@ -1659,8 +1948,10 @@ class WebUI(unittest.TestCase):
         self.pointer_click('#list-view')
         self.wait_js("document.querySelector('.media-grid.list .card-search-match mark')?.textContent === '雨夜' && !document.querySelector('#media-grid').hasAttribute('aria-busy')")
         self.view.resize(375, 740)
+        self.wait_js("innerWidth===375")
         self.assertTrue(self.js("return document.documentElement.scrollWidth <= innerWidth"))
         self.pointer_click('#grid-view')
+        self.wait_js("document.querySelector('#grid-view[aria-pressed=true]') && !document.querySelector('.media-grid.list')")
         self.js("location.hash='#browse'")
         self.wait_js("document.querySelector('.media-grid.roam') && document.querySelectorAll('.media-card').length === 5")
         self.js(search)
@@ -1728,7 +2019,8 @@ class WebUI(unittest.TestCase):
             buf=io.BytesIO();img.save(buf,'PNG')
             items.append(dict(type='image',preview='data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode()))
         fixture=dict(title='山间的三个清晨', source='https://www.pixiv.net/artworks/123',
-            authors=['画室小林'], items=items, origin=self.url.rstrip('/'),tab={'id':2}, signature='fixture',
+            authors=['画室小林'], items=items, origin=self.url.rstrip('/'),
+            targets=[dict(origin=self.url.rstrip('/'),mode='web'),dict(origin='http://127.0.0.1:18766',mode='desktop')],tab={'id':2}, signature='fixture',
             status=dict(state='partial',count=1,positions={'2':self.single},media_ids=[self.single],drafts=['fixture-draft']))
         script=QWebEngineScript()
         script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
@@ -1736,6 +2028,12 @@ class WebUI(unittest.TestCase):
         script.setSourceCode("window.example="+json.dumps(fixture)+""";
             window.chrome={runtime:{sendMessage:async msg=>{
                 if(msg.type==='work-preview')return example;
+                if(msg.type==='work-select'){example.origin=msg.origin;return {ok:true};}
+                if(msg.type==='work-open-item')return {shown:Boolean(window.desktopOpen)};
+                if(msg.type==='work-open-draft'){
+                    window.requestedDraft=msg.upload_id;
+                    return {shown:Boolean(window.desktopOpen)};
+                }
                 window.chosen=msg.positions;return {ok:true};
             }}, tabs:{query:async()=>[],create:async ({url})=>{window.opened=url;}}};""")
         self.page.scripts().insert(script)
@@ -1744,7 +2042,13 @@ class WebUI(unittest.TestCase):
         self.wait_js("document.querySelectorAll('#items img').length===3 && document.querySelector('#items img')?.naturalWidth>0")
         self.assertEqual(self.js("return [...document.querySelectorAll('#items input')].map(n=>n.checked)"),[True,False,True])
         self.assertIn('待确认 · 已收部分',self.js("return document.querySelector('#state').textContent"))
+        self.js("document.querySelector('#target').selectedIndex=1;document.querySelector('#target').dispatchEvent(new Event('change'))")
+        self.wait_js("example.origin.endsWith(':18766') && document.querySelector('#target').selectedIndex===1 && !document.querySelector('#get').disabled")
         self.layout_guide_shot('extensionWork-1','main')
+        self.js("window.desktopOpen=true;document.querySelector('#destinations a').click()")
+        self.wait_js("window.requestedDraft==='fixture-draft'")
+        self.assertFalse(self.js("return !!window.opened"))
+        self.js("window.desktopOpen=false")
         self.js("document.querySelector('#destinations a').click()")
         self.wait_js("window.opened?.endsWith('#edit?upload=fixture-draft')")
         self.js("document.querySelector('.item a').click()")
@@ -1761,6 +2065,12 @@ class WebUI(unittest.TestCase):
         self.js("example.title='Rule34 #1234'; example.source='https://rule34.xxx/index.php?page=post&s=view&id=1234'; example.items=example.items.slice(0,1);example.authors=['line_artist','color_artist'];example.status={state:'none',count:0,positions:{},media_ids:[],drafts:[]};document.querySelector('#retry').click()")
         self.wait_js("document.querySelector('#authors').textContent.includes('line_artist、color_artist')")
         self.layout_guide_shot('rule34-3','main')
+        self.js("""chrome.runtime.sendMessage=async msg=>msg.type==='work-preview'
+            ? {error:'请打开作品详情页'} : {origin:example.origin,targets:example.targets};
+            document.querySelector('#retry').click();""")
+        self.wait_js("document.querySelector('#state').textContent==='无法读取' && !document.querySelector('#target-row').hidden")
+        self.assertTrue(self.js("return document.querySelector('#desktop-pair').hidden"))
+        self.assertEqual(self.js("return document.querySelector('#target').options.length"),2)
 
     def test_extension_status_button_keyboard_focus(self):
         from pathlib import Path
@@ -2562,7 +2872,7 @@ class WebUI(unittest.TestCase):
         self.wait_js("document.querySelector('.editor-options[data-more-below]')")
         self.assertTrue(self.js("""const button=document.querySelector('[data-editor=suspend]');
             const tip=button.parentElement.querySelector('.help-tip').getBoundingClientRect();
-            return tip.left>button.getBoundingClientRect().right && tip.right<document.querySelector('[data-editor=cancel]').getBoundingClientRect().left"""))
+            return tip.left===button.getBoundingClientRect().right && tip.right<document.querySelector('[data-editor=cancel]').getBoundingClientRect().left"""))
         self.js("window.scrollTo(0,230);document.querySelector('.editor-options').scrollTop=80")
         self.wait_js("document.querySelector('.editor-options[data-more-above][data-more-below]') && scrollY>100")
         self.assertTrue(self.js("""const bounds=s=>document.querySelector(s).getBoundingClientRect();
@@ -2614,6 +2924,66 @@ class WebUI(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.js(f"document.querySelector('[data-rmode={mode}]').click();")
                 self.assertEqual(hover_cover(selector), library_zoom)
+
+    def test_roam_selected_uses_display_order_and_resumes_the_subset(self):
+        self.view.resize(390,780)
+        self.wait_js("innerWidth===390")
+        for route in ('library','browse'):
+            if route=='browse':
+                self.js("location.hash='#browse'")
+                self.wait_js("document.querySelector('.media-grid.roam .card-check')")
+            ids=self.js("""const checks=[...document.querySelectorAll('.card-check')];
+                checks[2].click(); checks[0].click();
+                return [checks[0],checks[2]].map(c=>Number(c.dataset.select))""")
+            self.assertTrue(self.js("""const r=document.querySelector('#selection-bar').getBoundingClientRect();
+                return r.left>=0 && r.right<=innerWidth && r.bottom<=innerHeight"""))
+            self.pointer_click('[data-action=roam-selected]')
+            self.wait_js("document.querySelector('#roam-reader[open][aria-busy=false]') && history.state?.roamReader")
+            self.assertEqual(self.js("return history.state.roamReader.ids"),ids)
+            self.assertTrue(self.js("return document.querySelector('[data-reader=previous]').disabled"))
+            self.pointer_click('[data-reader=next]')
+            self.wait_js("document.querySelector('.roam-reader-count').textContent==='2 / 2' && history.state.roamReader.index===1")
+            self.assertTrue(self.js("return document.querySelector('[data-reader=next]').disabled"))
+            self.pointer_click('[data-reader=close]')
+            self.wait_js("!history.state?.roamReader && !document.querySelector('#roam-reader').open")
+            self.assertEqual(self.js("return document.querySelectorAll('.card-check:checked').length"),2)
+            self.js("location.hash='#roam'")
+            self.wait_js("document.querySelector('[data-rresume]')")
+            self.js("document.querySelector('[data-rresume]').click()")
+            self.wait_js(f"document.body.dataset.page==='{route}' && document.querySelector('#roam-reader[open][aria-busy=false]')")
+            self.assertEqual(self.js("return history.state.roamReader.ids"),ids)
+            self.assertEqual(self.js("return history.state.roamReader.index"),1)
+            self.pointer_click('[data-reader=close]')
+            self.wait_js("!history.state?.roamReader && !document.querySelector('#roam-reader').open")
+
+    def test_roam_jump_and_favorites_keep_the_overview_accessible(self):
+        self.addCleanup(self.db.restore_annotations, self.db.annotation_snapshot([self.single]))
+        self.db.save_editor([dict(id=self.single, favorite=True)])
+        self.js("location.hash='#roam'")
+        self.wait_js("document.querySelector('.rv-home-gallery .rv-work')")
+        for width in (1280,390):
+            self.view.resize(width,720)
+            self.wait_js(f"innerWidth==={width}")
+            self.pointer_click('[data-rjump]')
+            self.wait_js("scrollY>0 && document.activeElement.id==='rv-gallery-title'")
+            self.assertTrue(self.js("""const box=s=>document.querySelector(s).getBoundingClientRect();
+                return box('#rv-gallery-title').top>=box('.rv-navigation').bottom-1 &&
+                    box('.rv-navigation').top>=box('.topbar').bottom-1 &&
+                    document.documentElement.scrollWidth<=innerWidth"""))
+            QTest.keyClick(self.view.focusProxy(),Qt.Key.Key_F,Qt.KeyboardModifier.ControlModifier)
+            self.wait_js("document.activeElement.matches('.rv-home-gallery [name=q]')")
+            self.pointer_click('[data-rfield=fav]')
+            self.wait_js("document.querySelector('.rv-chips [data-rclear=fav]') && document.querySelector('.rv-gallery .rv-work')")
+            self.assertTrue(self.js("""return [...document.querySelectorAll('.rv-gallery .rv-star')]
+                .every(star=>star.getAttribute('aria-pressed')==='true')"""))
+            self.pointer_click('[data-rmode=home]')
+            self.wait_js("scrollY===0")
+            self.pointer_click('[data-rjump]')
+            self.wait_js("scrollY>0 && document.querySelector('[data-rfield=fav]').checked")
+            self.pointer_click('.rv-chips [data-rclear=fav]')
+            self.wait_js("document.querySelectorAll('.rv-gallery .rv-work').length===5")
+            self.pointer_click('[data-rmode=home]')
+            self.wait_js("scrollY===0")
 
     def test_roam_overview_sparse_shelves_and_empty_library(self):
         recent = self.service.roam_overview(1, [], False)["recent"]
@@ -3535,6 +3905,7 @@ class WebUI(unittest.TestCase):
             return f"""document.querySelector('.media-card[data-id="{mid}"] .roam-frame {tag}')"""
 
         self.view.resize(1500, 1000)
+        self.wait_js("innerWidth===1500 && innerHeight===1000")
         self.pointer_click('[data-route=settings]')
         self.wait_js("document.querySelector('[name=roam_trigger]')")
         self.assertEqual(self.js("return document.querySelector('[name=roam_trigger]').value"),'hover')
@@ -3722,6 +4093,108 @@ class WebUI(unittest.TestCase):
         self.assertTrue(self.js("return document.querySelector('#disk-usage').getBoundingClientRect().height > 0"))
         self.view.resize(700, 700)
         self.wait_js("innerWidth <= 900 && document.querySelector('#disk-usage').getBoundingClientRect().height > 0")
+
+    def test_mobile_smart_storage_detail_and_offline_copy(self):
+        from src import settings
+        from src.web.server import Handler
+        self.addCleanup(self.service.storage.request)
+        self.addCleanup(settings.save, dict(settings.load()))
+        pic = Image.radial_gradient("L").resize((460, 280))
+        source = paths.MEDIA_DIR / "渐变色练习.png"
+        Image.merge("RGB", (pic, pic.point(lambda v: 210-v//2), pic.point(lambda v: 230-v//4))).save(
+            source, compress_level=0)
+        mid = self.db.insert_media(source.name, paths.to_rel(source), source.name, "image", source.stat().st_size, 460, 280)
+        self.addCleanup(source.unlink, missing_ok=True)
+        self.addCleanup(source.with_suffix(".webp").unlink, missing_ok=True)
+        self.addCleanup(self.db.delete_media, mid)
+        generate_thumbnail(source, "image", mid)
+        self.service.post("/api/settings", dict(media_encoding="smart", encoding_confirmed=True))
+        end = time.monotonic()+15
+        while not self.db.get_media(mid)["lossy_size"] or self.db.get_media(mid)["lossy_pending"]:
+            self.assertLess(time.monotonic(), end, self.service.storage.snapshot())
+            time.sleep(.04)
+        self.service.post("/api/settings", dict(media_encoding="original"))
+        original = Handler.dispatch
+        scope = {}
+        def dispatch(handler, write):
+            if handler.path == "/phone/progress":
+                handler.rfile.read(int(handler.headers.get("Content-Length", 0)))
+                return handler.json({"text":""})
+            if handler.path == "/phone/state":
+                return handler.json({"scope":scope})
+            if handler.path == "/phone/scope":
+                scope.update(json.loads(handler.rfile.read(int(handler.headers["Content-Length"]))))
+                return handler.json({})
+            return original(handler, write)
+        with patch.object(Handler, 'dispatch', dispatch):
+            self.profile.setHttpUserAgent(self.profile.httpUserAgent() + ' MediaFilesManagerAndroid/1')
+            self.view.resize(390,844)
+            self.page.setUrl(QUrl(self.url+f"?phone=1#library?item={mid}"))
+            self.wait_js("document.querySelector('#detail[open] [data-action=phone-save]')")
+            self.wait_js("document.querySelector('#detail .detail-preview img')?.naturalWidth===460")
+            self.assertTrue(self.js("return document.querySelector('.detail-meta').textContent.includes('已无损转换为 WebP')"))
+            self.assertFalse(self.js("return !document.querySelector('#toast').hidden && document.querySelector('#toast').classList.contains('error')"))
+            self.js("document.querySelector('.detail-meta').scrollIntoView({block:'center'})")
+            self.layout_guide_shot('phoneLibrary-2')
+            self.js("document.querySelector('#detail .detail-preview').scrollIntoView({block:'start'})")
+            self.layout_guide_shot('phoneOffline-2')
+            self.js("document.querySelector('[data-action=phone-save]').click()")
+            self.wait_js("document.querySelector('#toast').textContent.includes('离线保存范围')")
+            self.assertIn(mid,scope['items'])
+
+    def test_smart_storage_preview_confirm_and_pixel_review(self):
+        from src import settings
+        original = dict(settings.load())
+        self.addCleanup(self.service.storage.request)
+        self.addCleanup(settings.save, original)
+        self.js("document.querySelector('[data-route=settings]').click()")
+        self.wait_js("document.querySelector('#storage-pause') && !document.querySelector('#storage-pause').disabled")
+        self.js("document.querySelector('#storage-pause').click()")
+        self.wait_js("document.querySelector('#storage-pause').textContent==='继续整理'")
+        self.assertTrue(settings.get('storage_paused'))
+        # Only synthetic fixtures in test_support's temporary library.
+        for ext in ('png','webp'):
+            path = paths.MEDIA_DIR / ('灰阶练习.png' if ext == 'png' else '渐变色样.webp')
+            pic = Image.linear_gradient('L').resize((540, 380)).convert('RGB')
+            pic.save(path, **({'lossless':True} if ext == 'webp' else {'compress_level':0}))
+            mid = self.db.insert_media(path.name, paths.to_rel(path), path.name, 'image', path.stat().st_size, 540, 380)
+            # A detail download can still hold a Windows file handle until
+            # the shared server has drained its requests in tearDownClass.
+            self.addClassCleanup(path.unlink, missing_ok=True)
+            self.addCleanup(self.db.delete_media, mid)
+            generate_thumbnail(path, 'image', mid)
+        self.js("""const sel=document.querySelector('#storage-encoding');sel.value='compact';sel.dispatchEvent(new Event('change'));
+            document.querySelector('#storage-options').scrollIntoView({block:'center'});
+            document.querySelector('#storage-estimate').click()""")
+        self.wait_js("document.querySelector('#storage-estimate-status').textContent.includes('预计文件')")
+        self.assertEqual(settings.get('media_encoding'), 'original')
+        self.layout_guide_shot('smartStorage-1', '#storage-options')
+        self.js("document.querySelector('#storage-apply').click()")
+        self.wait_js("document.querySelector('#modal[open] #modal-body').textContent.includes('永久替换')")
+        self.layout_guide_shot('smartStorage-2', '#modal')
+        self.js("document.querySelector('#modal-cancel').click()")
+        self.assertEqual(settings.get('media_encoding'), 'original')
+        self.js("document.querySelector('#storage-apply').click();document.querySelector('#modal-submit').click()")
+        self.wait_js("document.querySelector('#storage-current').textContent.includes('极致节省')")
+        self.assertEqual(settings.get('media_encoding'), 'compact')
+        self.assertFalse(settings.get('media_lossy_enabled'))
+        self.js("""const sel=document.querySelector('#storage-encoding');sel.value='original';sel.dispatchEvent(new Event('change'));
+            document.querySelector('#storage-apply').click()""")
+        self.wait_js("document.querySelector('#storage-current').textContent.includes('原件保留') && !document.querySelector('#storage-pause').disabled")
+        self.js("document.querySelector('#storage-pause').click()")
+        self.wait_js("document.querySelector('#storage-pause').textContent==='暂停整理'")
+        self.js("""document.querySelector('#storage-duplicates').scrollIntoView({block:'center'});
+            document.querySelector('#storage-pixels').click()""")
+        self.wait_js("!document.querySelector('#storage-pixel-results').hidden")
+        self.layout_guide_shot('pixelDuplicates-1','#storage-duplicates')
+        self.js("document.querySelector('#storage-pixel-results').click()")
+        self.wait_js("document.querySelectorAll('#modal[open] .similar-item').length>=2")
+        self.js("document.querySelector('#modal [data-action=pixel-results][data-page=\"1\"]:not(:disabled)')?.click()")
+        self.wait_js("document.querySelector('#modal').textContent.includes('灰阶练习')")
+        self.wait_js("[...document.querySelectorAll('#modal .similar-item img')].every(img=>img.naturalWidth>0)")
+        self.layout_guide_shot('pixelDuplicates-2','#modal')
+        self.js("document.querySelector('#modal .similar-item').click()")
+        self.wait_js("document.querySelector('#detail[open] .detail-preview img')?.naturalWidth===540")
 
     def test_storage_mode_and_maintenance_status(self):
         from src import settings
@@ -4624,6 +5097,128 @@ class WebUI(unittest.TestCase):
         self.wait_js("document.querySelector('#editor-group-mode + .select-control') && document.querySelectorAll('.editor-item').length===2")
         return author, existing_id
 
+    def test_import_heading_help_stays_attached_without_triggering_actions(self):
+        self.stage_import_choice(captured=False)
+        for width in (1280, 390):
+            self.view.resize(width, 800)
+            self.wait_js(f"innerWidth==={width}")
+            for action, topic in (('suspend', 'suspendImport'), ('handoff', 'phoneHandoff')):
+                with self.subTest(width=width, action=action):
+                    selector = f'.editor-heading [data-editor={action}] + .help-anchor .help-tip'
+                    self.assertTrue(self.js(f"""
+                        const help=document.querySelector('{selector}');
+                        const a=help.parentElement.previousElementSibling.getBoundingClientRect();
+                        const b=help.getBoundingClientRect();
+                        return a.left>=0 && b.right<=innerWidth && a.right===b.left &&
+                            a.top===b.top && a.bottom===b.bottom && b.width>=24;
+                    """))
+                    self.pointer_click(selector)
+                    self.wait_js(f"document.querySelector('.help-guide-link')?.hash==='#{topic}'")
+                    self.assertTrue(self.js("return location.hash.startsWith('#edit') && !document.querySelector('#modal').open"))
+                    QTest.keyClick(self.view.focusProxy(), Qt.Key.Key_Escape)
+                    self.wait_js("!document.querySelector('.help-tooltip')")
+
+    def test_pc_handoff_flushes_and_releases_for_phone(self):
+        self.stage_import_choice(captured=False)
+        uid = self.js("return new URLSearchParams(location.hash.split('?')[1]).get('upload')")
+        self.js("""
+            const n = document.querySelector('[data-field=alias]');
+            n.value='春日山景';n.dispatchEvent(new Event('input',{bubbles:true}));
+            document.querySelector('[data-editor=handoff]').click();
+        """)
+        self.wait_js("document.querySelector('#modal').open && document.querySelector('#modal-submit').textContent==='交给手机'")
+        self.layout_guide_shot('phoneHandoff-3','#modal')
+        self.js("document.querySelector('#modal-submit').click()")
+        self.wait_js("document.body.dataset.page==='library' && document.querySelector('[data-action=capture-open]')")
+        upload = self.service.uploads[uid]
+        self.assertEqual(upload["draft"]["items"][0]["alias"],"春日山景")
+        self.assertTrue(upload["pending_capture"])
+        self.assertNotIn("editor_page",upload)
+        self.js("document.querySelector('[data-action=capture-open]').click()")
+        self.wait_js("document.querySelector('[data-field=alias]')?.value==='春日山景'")
+
+    def test_restart_import_link_counts_unclaimed_batches_and_follows_other_page(self):
+        import io
+        from src.web.import_drafts import load_upload, save_members
+        ids = []
+        for index in range(7):
+            uid = self.service.upload_start()["upload_id"]
+            ids.append(uid)
+            self.addCleanup(self.service.release_upload, uid)
+            image = io.BytesIO()
+            Image.new("RGB", (32, 32), (index * 20, 100, 200)).save(image, "PNG")
+            self.service.upload_file(uid, f"样图-{index}.png", io.BytesIO(image.getvalue()), image.tell())
+            with self.service.lock:
+                upload = self.service.uploads[uid]
+                save_members(upload)
+                self.service.uploads[uid] = load_upload(upload["root"].parent)
+        link = "document.querySelector('#import-link:not([hidden])')?.textContent==='待处理导入 · 7 批'"
+        with self.second_page(shared=False) as other:
+            for page in (self, other):
+                page.wait_js(link)
+                self.assertTrue(page.js("return document.querySelector('#capture-banner').hidden && document.body.dataset.page==='library'"))
+            self.assertTrue(all(not self.service.uploads[uid].get("editor_page") for uid in ids))
+            if directory := os.environ.get('MFM_RESTART_IMPORT_GUIDE_DIR'):
+                QTest.qWait(300)
+                shot = self.view.grab().copy(self.view.width()-580, 0, 580, 106)
+                self.assertTrue(shot.save(os.path.join(directory, 'suspendImport-3.webp'), 'WEBP', 95))
+            self.pointer_click('#import-link')
+            self.wait_js("document.querySelectorAll('[data-batch-id]').length===7")
+            other.wait_js("document.querySelector('#import-link').hidden && document.querySelector('#capture-banner').hidden")
+            self.pointer_click('[data-editor=suspend]')
+            self.wait_js(link)
+            self.assertTrue(self.js("return document.querySelector('#capture-banner').hidden"))
+
+    def test_restart_import_link_recovers_editor_and_pending_ai(self):
+        from src.web.import_drafts import load_upload
+        store = self.service.ai_connections
+        self.addCleanup(store.path.unlink, missing_ok=True)
+        store.change(dict(name="导入示例", format="responses", base="http://localhost:11434/v1", model="vision"))
+        self.stage_import_choice(captured=False)
+        uid = self.js("return location.hash.split('upload=')[1].split('&')[0]")
+        self.js("""
+            const mode=document.querySelector('#editor-group-mode');
+            mode.value='group';mode.dispatchEvent(new Event('change',{bubbles:true}));
+            document.querySelector('#editor-group-name').value='山间日记';
+            document.querySelector('[data-editor=item][data-index="1"]').click();
+            const notes=document.querySelector('[data-field=notes]');
+            notes.value='云层下的山峰';notes.dispatchEvent(new Event('input',{bubbles:true}));
+            document.querySelector('#editor-new-tag').value='山景';
+            document.querySelector('[data-editor=new-tag]').click();
+            document.querySelector('#editor-ai-tool > summary').click();
+        """)
+        self.wait_js("document.querySelector('[data-ai-op=run]')?.disabled===false")
+        self.js("""
+            const original=window.fetch;
+            window.fetch=async (url,...args)=>url==='/api/ai/tag'
+                ?new Response(JSON.stringify({suggestions:[{action:'add',name:'绿色',category:'颜色'}]}))
+                :original(url,...args);
+            document.querySelector('[data-ai-op=run]').click();
+        """)
+        self.wait_js("document.querySelector('.ai-proposal')?.textContent.includes('绿色')")
+        self.pointer_click('[data-editor=suspend]')
+        self.wait_js("document.body.dataset.page==='library'")
+        self.tearDown()
+        with self.service.lock:
+            folder = self.service.uploads[uid]["root"].parent
+            self.service.uploads[uid] = load_upload(folder)
+        self.setUp()
+        self.wait_js("document.querySelector('#import-link:not([hidden])')?.textContent==='待处理导入 · 1 批'")
+        self.assertTrue(self.js("return document.querySelector('#capture-banner').hidden"))
+        self.pointer_click('#import-link')
+        self.wait_js("document.querySelector('[data-field=notes]')?.value==='云层下的山峰'")
+        self.assertEqual(self.js("return document.querySelector('#editor-group-name').value"), '山间日记')
+        self.assertEqual(self.js("return document.querySelector('#editor-group-mode').value"), 'group')
+        self.assertTrue(self.js("return document.querySelector('#editor-page').textContent.includes('山景')"))
+        self.js("document.querySelector('#editor-ai-tool > summary').click()")
+        self.wait_js("document.querySelector('.ai-proposal')?.textContent.includes('绿色')")
+        self.js("document.querySelector('[data-editor=cancel]').click()")
+        self.answer_dialog()
+        self.wait_js("document.body.dataset.page==='library'")
+        self.assertTrue(self.js("return document.querySelector('#import-link').hidden && document.querySelector('#capture-banner').hidden"))
+        self.assertNotIn(uid, self.service.uploads)
+        self.assertFalse(folder.exists())
+
     def test_suspended_import_keeps_member_and_notifies_when_ai_finishes(self):
         self.assertFalse(self.js("return !!document.querySelector('#library-roam')"))
         store=self.service.ai_connections
@@ -4952,7 +5547,24 @@ class WebUI(unittest.TestCase):
         ids=self.js("return [...document.querySelectorAll('[data-batch-id]')].map(n=>n.dataset.batchId)")
         for uid in ids:self.addCleanup(self.service.release_upload,uid)
         self.assertEqual(self.js("return [...document.querySelectorAll('.editor-heading button')].filter(n=>!n.closest('.help-tip')).map(n=>n.textContent)"),
-                         ['暂时离开','取消导入','取消全部批次导入','确认导入','确认所有批次导入'])
+                         ['暂时离开','交给手机','取消导入','取消全部批次导入','确认导入','确认所有批次导入'])
+        self.assertTrue(self.js("""
+            const boxes=[...document.querySelectorAll('.editor-heading .button')]
+                .map(n=>(n.closest('.feature-help') || n).getBoundingClientRect());
+            const gap=boxes[1].left-boxes[0].right;
+            return boxes.length===6 && gap>0 && boxes.every((box,i)=>box.top===boxes[0].top &&
+                box.height===boxes[0].height && (!i || box.left-boxes[i-1].right===gap));
+        """))
+        self.view.resize(390, 800)
+        self.wait_js("innerWidth===390")
+        self.assertTrue(self.js("""
+            const [cancel,cancelAll,save,saveAll]=[...document.querySelectorAll('.editor-heading .button')]
+                .slice(2).map(n=>n.getBoundingClientRect());
+            return cancel.top===cancelAll.top && save.top===saveAll.top && save.top>cancel.bottom &&
+                cancel.left===save.left && cancelAll.right===saveAll.right && saveAll.right<=innerWidth;
+        """))
+        self.view.resize(1450, 860)
+        self.wait_js("innerWidth===1450")
         self.assertFalse(self.js("return !!document.querySelector('[data-import-check]')"))
         click('[data-import-choose]')
         self.js("""const buttons=()=>[...document.querySelectorAll('[data-import-check]')];

@@ -2,6 +2,7 @@
 import test_support
 import base64
 import http.client
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,29 @@ class ConnectionTests(unittest.TestCase):
     setUp=Helpers.setUp;tearDown=Helpers.tearDown
     request=Helpers.request;post=Helpers.post
 
+    def test_automatic_discovery_requires_project_extension_and_locator_only_returns_port(self):
+        from src.web.server import CAPTURE_EXTENSION_ORIGIN
+        manifest = json.loads((ROOT/'app/extension/manifest.json').read_text(encoding='utf-8'))
+        digest = hashlib.sha256(base64.b64decode(manifest['key'])).hexdigest()[:32]
+        origin = 'chrome-extension://' + ''.join(chr(97+int(c,16)) for c in digest)
+        self.assertEqual(origin, CAPTURE_EXTENSION_ORIGIN)
+        route = '/bridge/discover'
+        for invalid in ({}, {'Origin':'https://example.org'}, {'Origin':'chrome-extension://'+'a'*32},
+                        {'Origin':origin, 'Host':'example.org'}):
+            self.assertEqual(self.request(route, b'', invalid)[0], 403)
+        self.assertEqual(self.request(route, headers={'Origin':origin})[0], 403)
+        status, info, headers = self.request(route, b'', {'Origin':origin})
+        self.assertEqual((status, info['mode'], headers['Cache-Control']), (200, 'web', 'no-store'))
+        self.assertEqual(info['key'], self.service.bridge_key)
+        self.assertEqual(self.request('/bridge/status', headers={'Origin':origin})[0], 403)
+        self.server.advertise_port((0, 0))
+        locator = self.server.discovery_listener
+        with unittest.mock.patch.object(self, 'server', locator):
+            self.assertEqual(self.request(route, b'', {'Origin':origin})[:2], (200, {
+                'application':'media-files-manager', 'mode':'web', 'port':locator.advertised_port}))
+            for path in ('/', '/api/bootstrap', '/bridge/status'):
+                self.assertEqual(self.request(path, headers={'Origin':origin})[0], 404)
+
     def test_tool_page_provides_automatic_credentials_only_to_its_origin(self):
         status,content,headers=self.request('/')
         self.assertEqual(status,200)
@@ -46,6 +70,8 @@ class ConnectionTests(unittest.TestCase):
         for headers in ({'Origin':'https://evil.example'},{'Host':'evil.example'}):
             self.assertEqual(self.request('/',headers=headers)[0],403)
         self.assertEqual(self.request('/bridge/status',headers={'Origin':'chrome-extension://'+'a'*32})[0],403)
+        self.assertEqual(self.request('/bridge/desktop-pair',{'challenge':'a'*32,'begin':True},
+                                     {'Origin':'chrome-extension://'+'a'*32})[0],403)
 
     def test_connection_failure_is_visible_in_tool_diagnostics(self):
         self.post('/api/bridge/report',dict(phase='error',message='Fixture WebSocket failure',version='1.1.0'))
@@ -55,6 +81,12 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(body['connection']['message'],'Fixture WebSocket failure')
         self.assertFalse(body['connected'])
         self.assertNotIn('key',body['connection'])
+
+    @unittest.skipUnless(test_support.node_executable(),'Node is unavailable')
+    def test_web_ready_while_desktop_and_tab_discovery_stall(self):
+        result=subprocess.run([test_support.node_executable(),str(ROOT/'testProject/test_auto_discovery.mjs')],
+                              capture_output=True,text=True,encoding='utf-8',timeout=6)
+        self.assertEqual(result.returncode,0,result.stderr+result.stdout)
 
     @unittest.skipUnless(test_support.node_executable(),'Node is unavailable')
     def test_extension_automatically_connects_reconnects_and_reports_failure(self):
@@ -97,6 +129,18 @@ class BallTests(unittest.TestCase):
             ball.close();ball.deleteLater();self.app.processEvents();settings.save(old)
 
 class RuntimeTests(unittest.TestCase):
+    def test_open_web_version_uses_frozen_executable_or_source(self):
+        from unittest.mock import patch
+        from src import paths, runtime
+        with patch("subprocess.Popen") as launch:
+            with patch.object(sys, "frozen", True, create=True):
+                runtime.open_web_version()
+                self.assertEqual(launch.call_args.args[0], [sys.executable, "--console"])
+            runtime.open_web_version(demo=True)
+            command = launch.call_args.args[0]
+            self.assertEqual(command[1:], [str(paths.APP_DIR / "main.py"), "--console", "--demo", "--port", "0"])
+            self.assertEqual(launch.call_args.kwargs["cwd"], paths.BASE_DIR)
+
     def test_port_reuse_requires_same_library_and_normal_mode(self):
         # Exercise the actual entry point from two disposable portable copies.
         with tempfile.TemporaryDirectory() as temp, ExitStack() as processes:

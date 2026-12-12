@@ -10,6 +10,13 @@ from . import paths
 from .group_files import GROUPS_DIR_NAME, STANDALONE_TYPES
 
 
+def download_name(row, path):
+    name = row["original_name"] or path.name
+    if row["lossy_sha256"] and path.suffix.lower() in (".webp", ".avif"):
+        return str(Path(name).with_suffix(path.suffix))
+    return name
+
+
 def _unique_name(name, used) -> str:
     name = paths.sanitize_filename(str(name or "file")) or "file"
     base = name.split(".", 1)[0].rstrip().upper()
@@ -118,7 +125,7 @@ def export_media_zip(database, tag_ids, zip_path, progress_cb=None,
                     folder, used = row['media_type'], type_names[row['media_type']]
                 else:
                     folder, used = '', root_names
-                name = _unique_name(row["original_name"] or path.name, used)
+                name = _unique_name(download_name(row, path), used)
                 if folder:
                     name = folder + '/' + name
                 zf.write(path, name)

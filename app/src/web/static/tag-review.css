@@ -1,7 +1,8 @@
 .org-workspace { display:grid; grid-template-rows:auto minmax(0,1fr) auto; height:100vh; height:100dvh; min-width:0; background:var(--bg); color:var(--ink); }
-body[data-page="tag-review"] #main { padding:0; max-width:none; }
+body[data-page="tag-review"] .workspace { height:100dvh; min-height:0; }
+body[data-page="tag-review"] #main { padding:0; max-width:none; min-height:360px; }
 body[data-page="tag-review"] .page-heading { display:none; }
-#tag-review-root { height:calc(100dvh - 60px); min-height:360px; }
+#tag-review-root { height:100%; }
 #org-receipt { padding:10px 20px; font-weight:600; color:var(--ink); background:var(--accent-soft); border-bottom:1px solid var(--line); }
 .org-row-status { display:block; margin:6px 0; color:var(--accent); }
 .org-row .org-reason { display:grid; gap:3px; margin:10px 0 4px; border-inline-start:3px solid var(--accent); padding:8px 12px; color:var(--ink); background:var(--bg); }

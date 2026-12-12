@@ -72,13 +72,18 @@ class ReturnedTrash:
                         if len(self.mismatches) > 128:
                             self.mismatches.popitem(last=False)
                         continue
-                with mutations:
+                while not mutations.acquire(timeout=.2):
+                    if stopped.is_set():
+                        return
+                try:
                     if stopped.is_set():
                         return
                     if paths.from_rel(row["rel_path"]).resolve() != source or file_identity(source) != identity:
                         continue
                     db.restore_archive(row["id"])
                     restored()
+                finally:
+                    mutations.release()
             except (OSError, ValueError):
                 continue
         if len(candidates) < 64:

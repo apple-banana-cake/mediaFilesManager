@@ -1,32 +1,61 @@
 """Native window around the existing local media interface."""
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, Qt, QUrl, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QLockFile, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPalette
-from PySide6.QtNetwork import QLocalServer
+from PySide6.QtNetwork import QLocalServer, QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMainWindow, QMessageBox
+from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog,
+                               QLabel, QMainWindow, QMessageBox, QPushButton, QScrollBar, QWidget)
 
 from . import paths, runtime, settings
+from .web.bridge import CAPTURE_EXTENSION_ORIGIN
+
+
+class ScrollbarActivity(QObject):
+    """Watch Qt's own scrollbars, including those created lazily by file dialogs."""
+
+    def eventFilter(self, widget, event):
+        if event.type() == QEvent.Show and isinstance(widget, QScrollBar) and not widget.property("mfmTracked"):
+            widget.setProperty("mfmTracked", True)
+            timer = QTimer(widget)
+            timer.setSingleShot(True)
+
+            def show_thumb(*_):
+                if not widget.property("mfmMoving"):
+                    widget.setProperty("mfmMoving", True)
+                    widget.style().polish(widget)
+                    widget.update()
+                timer.start(400)
+
+            def hide_thumb():
+                widget.setProperty("mfmMoving", False)
+                widget.style().polish(widget)
+                widget.update()
+
+            widget.valueChanged.connect(show_thumb)
+            timer.timeout.connect(hide_thumb)
+        return False
 
 
 def style_desktop_scrollbars(app):
     # Qt's file pickers share the application's widget style, including their tree views.
     dark = app.palette().color(QPalette.Base).lightness() < 128
-    colors = ("#607b6b", "#85a38f", "#9ac9ae") if dark else ("#80968b", "#537566", "#296d58")
+    color = "#8ba99b" if dark else "#80968b"
+    if not app.findChild(ScrollbarActivity):
+        app.installEventFilter(ScrollbarActivity(app))
     app.setStyleSheet("""
         QScrollBar { background: transparent; border: none; }
-        QScrollBar:vertical { width: 10px; }
-        QScrollBar:horizontal { height: 10px; }
-        QScrollBar::handle { background: %s; border-radius: 3px; }
-        QScrollBar::handle:vertical { min-height: 28px; margin: 0 2px; }
-        QScrollBar::handle:horizontal { min-width: 28px; margin: 2px 0; }
-        QScrollBar::handle:hover { background: %s; }
-        QScrollBar::handle:pressed { background: %s; }
+        QScrollBar:vertical { width: 4px; }
+        QScrollBar:horizontal { height: 4px; }
+        QScrollBar::handle { background: transparent; border-radius: 2px; }
+        QScrollBar[mfmMoving="true"]::handle { background: %s; }
+        QScrollBar::handle:vertical { min-height: 28px; }
+        QScrollBar::handle:horizontal { min-width: 28px; }
         QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
         QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
-    """ % colors)
+    """ % color)
 
 
 class LibraryPage(QWebEnginePage):
@@ -47,10 +76,10 @@ class LibraryPage(QWebEnginePage):
             return
         if self.local(url):
             if url.path() == "/connect-chrome":
-                self.window.connect_chrome()
-            elif url.fragment() == "desktop-player" and url.path().startswith(("/media/", "/staged/")):
-                url.setFragment("")
-                self.window.play_media(url)
+                if url.fragment() == "retry":
+                    self.window.retry_chrome()
+                else:
+                    self.window.connect_chrome()
             else:
                 self.window.open_reference(url)
         elif url.scheme() in ("https", "http"):
@@ -66,15 +95,19 @@ class LibraryPage(QWebEnginePage):
 
 class DesktopWindow(QMainWindow):
     finished = Signal()
+    pair_requested = Signal(str)
 
-    def __init__(self, url, library_id, *, demo=False, busy=None):
+    def __init__(self, url, library_id, *, demo=False, busy=None, service=None):
         super().__init__()
         self.origin = QUrl(url)
+        self.demo = demo
         self.busy = busy
+        self.service = service
+        self.pair_bar = None
+        self.pair_help = None
         self.closing = False
         self.downloads = set()
         self.references = set()
-        self.player_window = None
         self.windowed_state = Qt.WindowNoState
         # Windows named pipes may have multiple listeners. Only one process may
         # open a library's persistent WebEngine profile at a time.
@@ -88,6 +121,8 @@ class DesktopWindow(QMainWindow):
             self.profile_lock.unlock()
             raise RuntimeError("无法注册桌面窗口：" + self.channel.errorString())
         self.channel.newConnection.connect(self.activate_pending)
+        self.close_network = QNetworkAccessManager(self)
+        self.checking_close = False
         self.profile = QWebEngineProfile(self) if demo else QWebEngineProfile("mfm-" + library_id, self)
         if not demo:
             self.profile.setPersistentStoragePath(str(paths.DATA_DIR / ".desktop-profile"))
@@ -109,11 +144,51 @@ class DesktopWindow(QMainWindow):
             if shortcut == "F11":
                 action.setAutoRepeat(False)
         window_menu.addSeparator()
-        window_menu.addAction("在浏览器中打开", lambda: runtime.open_browser(self.view.url().toString()))
-        self.menuBar().addAction("连接 Chrome 采集扩展", self.connect_chrome)
+        window_menu.addAction("打开网页版", self.open_web_version)
+        connect_action = self.menuBar().addAction("连接 Chrome 采集扩展", self.connect_chrome)
+        connect_action.setStatusTip("查看 Chrome 采集扩展的自动连接状态")
+        if self.origin.port() != 8766:
+            self.statusBar().showMessage(f"Chrome 扩展连接此桌面版的端口为 {self.origin.port()}")
         if QApplication.platformName() == "windows":
             runtime.disable_window_transitions(int(self.winId()))
+        if service is not None:
+            self.pair_requested.connect(self.show_pair_request)
+            service.desktop_pair_prompt = self.pair_requested.emit
         self.view.load(self.origin)
+
+    def show_pair_request(self, challenge):
+        # Leave the Chrome popup and the current media editor in place.
+        if self.pair_help is not None:
+            self.pair_help.hide()
+        if self.pair_bar is None:
+            self.pair_bar = QWidget(self)
+            layout = QHBoxLayout(self.pair_bar)
+            layout.setContentsMargins(4, 0, 4, 0)
+            self.pair_label = QLabel()
+            layout.addWidget(self.pair_label)
+            for text, decision in (("允许连接", True), ("拒绝", False)):
+                button = QPushButton(text)
+                button.clicked.connect(lambda checked=False, allowed=decision: self.answer_pair(allowed))
+                layout.addWidget(button)
+            self.statusBar().addPermanentWidget(self.pair_bar)
+            self.pair_timer = QTimer(self.pair_bar)
+            self.pair_timer.setSingleShot(True)
+            self.pair_timer.timeout.connect(lambda: self.answer_pair(False))
+        self.pair_challenge = challenge
+        self.pair_label.setText(f"Chrome 采集扩展请求连接。请核对扩展中的编号 {challenge[-6:].upper()}")
+        self.pair_bar.show()
+        self.pair_timer.start(60000)
+
+    def answer_pair(self, allowed):
+        self.service.decide_pair(self.pair_challenge, allowed)
+        self.pair_timer.stop()
+        self.pair_bar.hide()
+
+    def open_web_version(self):
+        try:
+            runtime.open_web_version(self.demo)
+        except OSError as error:
+            QMessageBox.warning(self, "未能打开网页版", str(error))
 
     def create_view(self, parent):
         view = QWebEngineView(parent)
@@ -177,9 +252,34 @@ class DesktopWindow(QMainWindow):
         self.activateWindow()
 
     def connect_chrome(self):
+        if self.pair_help is None:
+            box = QMessageBox(self)
+            box.setWindowModality(Qt.NonModal)
+            box.setWindowTitle("连接 Chrome 采集扩展")
+            box.setInformativeText(f"启用新版扩展后会自动检测网页版和桌面版。打开作品面板可立即检测，在「采集到」选择接收端。此桌面窗口的端口为 {self.origin.port()}。")
+            box.addButton("关闭", QMessageBox.RejectRole)
+            box.addButton("重新检测两端", QMessageBox.ActionRole).clicked.connect(self.retry_chrome)
+            box.addButton("使用浏览器连接页", QMessageBox.ActionRole).clicked.connect(self.open_pairing_page)
+            self.pair_help = box
+        connected = self.service is not None and self.service.bridge_queue is not None
+        self.pair_help.setText("Chrome 采集扩展已连接桌面版。" if connected else "正在等待 Chrome 采集扩展自动连接。")
+        self.pair_help.show()
+        self.pair_help.raise_()
+
+    def open_pairing_page(self):
         url = self.origin.resolved(QUrl("/connect-chrome")).toString()
         if not runtime.open_chrome_pairing(url):
             QInputDialog.getText(self, "连接 Chrome 采集扩展", "请复制地址，在已安装采集扩展的 Chrome 中打开：", text=url)
+
+    def retry_chrome(self):
+        if self.service and self.service.bridge_queue is not None:
+            try:
+                self.service.send_bridge("discover")
+                self.statusBar().showMessage("已请求采集扩展重新检测两端。", 4000)
+            except ValueError as error:
+                self.statusBar().showMessage(str(error), 4000)
+        elif not runtime.open_chrome_pairing(CAPTURE_EXTENSION_ORIGIN + "/options.html"):
+            self.statusBar().showMessage("打开已安装采集扩展的浏览器即可检测两端。", 6000)
 
     def open_reference(self, url):
         view = self.create_view(self)
@@ -193,12 +293,6 @@ class DesktopWindow(QMainWindow):
             runtime.disable_window_transitions(int(view.winId()))
         view.load(url)
         view.show()
-
-    def play_media(self, url):
-        if self.player_window is None:
-            from .desktop_player import DesktopPlayer
-            self.player_window = DesktopPlayer(self)
-        self.player_window.play(url)
 
     def save_download(self, request):
         filename, _ = QFileDialog.getSaveFileName(self, "保存下载文件",
@@ -226,12 +320,35 @@ class DesktopWindow(QMainWindow):
             event.accept()
             return
         event.ignore()
+        if self.checking_close:
+            return
+        self.checking_close = True
+        route = "/api/capture/status?closing=" + ("service" if self.busy else "window")
+        request = QNetworkRequest(self.origin.resolved(QUrl(route)))
+        request.setTransferTimeout(2500)
+        reply = self.close_network.get(request)
+        reply.finished.connect(lambda: self.confirm_close(reply))
+
+    def confirm_close(self, reply):
+        import json
+        try:
+            pending = json.loads(bytes(reply.readAll())).get("pending_count", 0)
+        except (ValueError, AttributeError):
+            pending = None
+        reply.deleteLater()
+        self.checking_close = False
+        if self.closing:
+            return
         service_busy = self.busy and self.busy()
-        if self.downloads or service_busy:
+        if self.downloads or service_busy or pending is None or pending:
             message = "关闭窗口将退出本地服务，运行中的后台任务会请求取消。" if service_busy else ""
+            if pending:
+                message += f"还有 {pending} 批导入未完成。已接收的文件和保存的草稿会保留在本机，下次可继续导入。"
+            elif pending is None:
+                message += "未能确认是否还有未完成的导入。"
             if self.downloads:
                 message += "本窗口仍在下载的文件将中断。"
-            if QMessageBox.question(self, "任务正在进行", message + "确定关闭？",
+            if QMessageBox.question(self, "关闭媒体管理器", message + "确定关闭？",
                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
         # Chromium runs the editor's beforeunload handler before emitting windowCloseRequested.
@@ -244,9 +361,11 @@ class DesktopWindow(QMainWindow):
 
     def dispose(self):
         self.closing = True
+        if self.service is not None:
+            with self.service.lock:
+                self.service.desktop_pair_prompt = None
+                self.service.pending_pair = None
         self.channel.close()
-        if self.player_window:
-            self.player_window.close()
         for view in list(self.references):
             view.deleteLater()
         self.view.deleteLater()

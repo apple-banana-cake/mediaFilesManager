@@ -1,10 +1,17 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>当前作品</title><link rel="icon" href="icons/32.png"><link rel="stylesheet" href="work.css"><script defer src="work.js"></script></head>
+<title>当前作品</title><link rel="icon" href="icons/32.png"><link rel="stylesheet" href="work.css">
+<script defer src="scrollbars.js"></script><script defer src="desktop-pair.js"></script><script defer src="work.js"></script></head>
 <body><main>
   <header><span id="site">当前作品</span><strong id="state" role="status">正在识别…</strong></header>
   <h1 id="title">作品预览</h1><p id="authors" hidden></p>
+  <label id="target-row" hidden>采集到 <select id="target"></select></label>
   <div id="destinations"></div>
+  <details id="desktop-pair" hidden><summary>手动指定桌面端口</summary>
+    <form><label>桌面端口 <input name="port" type="number" min="1" max="65535" value="8766" required></label>
+      <button type="submit">请求连接</button></form>
+    <p id="pair-status" role="status"></p>
+  </details>
   <section id="selection" hidden>
     <div class="toolbar"><strong id="total"></strong><button id="all">全选</button><button id="clear">清空选择</button></div>
     <div id="items" aria-label="可获取的媒体"></div>

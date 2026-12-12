@@ -5,8 +5,8 @@ const root=path.resolve(import.meta.dirname,'..');
 const config={};const listeners={};const sockets=[];let optionsOpened=0;
 const defaultTitle='Synthetic capture action';
 let badge='',actionTitle=defaultTitle;
-let info={origin:'http://127.0.0.1:19327',key:'synthetic-key-'.repeat(4),protocol:2,application:'media-files-manager',instance:'fixture'};
-let toolOpen=true,failSocket=false;
+let info={origin:'http://127.0.0.1:19327',key:'synthetic-key-'.repeat(4),protocol:2,mode:'desktop',application:'media-files-manager',instance:'fixture'};
+let toolOpen=false,failSocket=false;
 const event=name=>({addListener(fn){listeners[name]=fn;}});
 globalThis.chrome={
  storage:{local:{get:async()=>({...config}),set:async value=>Object.assign(config,value)}},
@@ -15,10 +15,11 @@ globalThis.chrome={
  windows:{update:async()=>{}},
  scripting:{executeScript:async ({target})=>[{result:target.tabId===2?{...info}:null}]},
  action:{setBadgeBackgroundColor:async()=>{},setBadgeText:async({text})=>{badge=text;},setTitle:async({title})=>{actionTitle=title;},onClicked:event('action')},
+ contextMenus:{onClicked:event('menu')},
  alarms:{create(){},onAlarm:event('alarm')},declarativeNetRequest:{updateSessionRules:async()=>{}}
 };
 const realTimeout=globalThis.setTimeout,realInterval=globalThis.setInterval;
-globalThis.setTimeout=(fn,ms)=>{const t=realTimeout(fn,ms);t.unref();return t;};
+globalThis.setTimeout=(fn,ms)=>{const t=realTimeout(fn,ms);if(ms!==750)t.unref();return t;};
 globalThis.setInterval=(fn,ms)=>{const t=realInterval(fn,ms);t.unref();return t;};
 globalThis.fetch=async()=>{throw new Error('fixture offline');};
 class WS{
@@ -32,6 +33,28 @@ await import(pathToFileURL(path.join(root,'app/extension/background.js')).href);
 const settle=async()=>{for(let i=0;i<10;i++)await new Promise(setImmediate);};
 const message=(data,sender={id:chrome.runtime.id})=>new Promise(resolve=>listeners.message(data,sender,resolve));
 await settle();
+// First install: no manager tab, previous credentials, or web service.
+assert.equal(config.origin,undefined);
+assert.equal(sockets.length,0);
+const initialPanel={id:chrome.runtime.id,url:chrome.runtime.getURL('work.html')};
+assert.ok((await message({type:'work-preview'},initialPanel)).disconnected);
+const challenge='1234567890abcdef'.repeat(2);
+const pair={type:'work-pair-desktop',port:19327,challenge};
+assert.ok(!listeners.message(pair,{id:chrome.runtime.id,url:'https://example.org/'},()=>{}));
+let enrollments=0;
+const offlineFetch=globalThis.fetch;
+globalThis.fetch=async (url,options)=>{
+  if(!url.endsWith('/bridge/desktop-pair'))return Response.json({});
+  assert.equal(url,info.origin+'/bridge/desktop-pair');
+  assert.equal(options.redirect,'error');
+  assert.deepEqual(JSON.parse(options.body),{challenge,begin:enrollments===0});
+  enrollments++;
+  return Response.json(enrollments===1?{pending:true}:info);
+};
+assert.deepEqual(await message(pair,initialPanel),{ok:true});
+assert.equal(enrollments,2);
+globalThis.fetch=offlineFetch;
+const originalPeer=config.peer_desktop;
 assert.equal(config.origin,info.origin);assert.equal(config.key,info.key);
 assert.equal(optionsOpened,0);
 assert.equal((await message({type:'mfm-connection-status'})).phase,'connected');
@@ -50,7 +73,7 @@ assert.equal(createdTabs.length,0);
 desktopShown=false;
 sockets[0].onmessage({data:JSON.stringify({type:'show'})});
 await settle();
-assert.deepEqual(createdTabs,[{url:info.origin+'/'}]);
+assert.equal(createdTabs.length,0,'A desktop command must never open a manager tab');
 chrome.tabs.query=toolTabs;
 chrome.tabs.create=createTab;
 globalThis.fetch=offline;
@@ -180,6 +203,7 @@ chrome.scripting.executeScript=async options=>options.target.tabId===3 ? [{resul
   source_url:activeUrl,assets:pages,title:'Fixture gallery',author:{name:'A'},page_count:3}}] : discoveryScript(options);
 globalThis.fetch=async (url,options)=>{
   if(url.startsWith('https://i.pximg.net/')) {requests.push(url);return new Response('fixture')}
+  if(url.endsWith('/bridge/show-desktop'))return Response.json({shown:true});
   if(url.endsWith('/bridge/work-status'))return Response.json({state:'none',drafts:[],positions:{},media_ids:[],count:0});
   if(url.endsWith('/bridge/prepare'))selectedBody=JSON.parse(options.body);
   return Response.json(url.endsWith('/bridge/prepare')?{upload_id:'fixture'}:{});
@@ -189,7 +213,7 @@ const normalFetch=globalThis.fetch;
 globalThis.fetch=async(url,options)=>url.endsWith('/bridge/work-status')
   ? Response.json({state:'partial',drafts:[],positions:{},media_ids:[1],count:1}) : normalFetch(url,options);
 listeners.tabUpdated(3,{status:'complete'},{id:3,active:true,url:activeUrl});
-await settle();assert.equal(badge,'部分');
+await settle();assert.equal(badge,'');assert.match(actionTitle,/部分/);
 globalThis.fetch=normalFetch;
 const preview=await message({type:'work-preview'},panel);
 assert.equal(preview.items.length,3);assert.equal(requests.length,0);
@@ -200,8 +224,124 @@ assert.deepEqual(selectedBody.work_positions,[1,3]);assert.equal(selectedBody.wo
 pages.reverse();
 assert.match((await message(pick,panel)).error,/变化/);
 assert.equal(requests.length,2);
+// The toolbar checks the target's live status before downloading any originals.
+const clicked={id:3,url:activeUrl,windowId:5,active:true};
+const popups=[],windows=[],notices=[];
+chrome.action.setPopup=async details=>popups.push(details);
+chrome.action.openPopup=async ({windowId})=>popups.push(windowId);
+chrome.windows.create=async details=>windows.push(details);
+const galleryScript=chrome.scripting.executeScript;
+chrome.scripting.executeScript=async options=>options.func.name==='showCaptureNotice'
+  ? notices.push(options.args[1]) : galleryScript(options);
+const empty={state:'none',count:0,positions:{},media_ids:[],drafts:[]};
+let liveStatus=empty,prepares=0,probes=0;
+globalThis.fetch=async (url,options)=>{
+  if(url.endsWith('/bridge/work-status') && JSON.parse(options.body).total){
+    probes++;
+    assert.equal(new URL(url).origin,info.origin);
+    assert.deepEqual(JSON.parse(options.body),{source_url:clicked.url,total:3});
+    return Response.json(liveStatus);
+  }
+  if(url.endsWith('/bridge/prepare'))prepares++;
+  return normalFetch(url,options);
+};
+requests.length=0;
+await listeners.action(clicked);
+assert.equal(probes,1);assert.equal(prepares,1);
+assert.deepEqual(requests,pages.map(p=>p.url));
+assert.deepEqual(selectedBody.work_positions,[1,2,3]);
+assert.deepEqual(popups,[]);assert.deepEqual(windows,[]);
+requests.length=0;
+for(const conflict of [{state:'saved',count:3},{state:'partial',count:1},{state:'linked',count:4},{drafts:['waiting']}]){
+  liveStatus={...empty,...conflict};
+  await listeners.action(clicked);
+  assert.deepEqual(popups.splice(0),[{tabId:3,popup:'work.html'},5,{tabId:3,popup:''}]);
+}
+assert.deepEqual(requests,[]);assert.equal(prepares,1);
+assert.deepEqual(notices,[]);
+liveStatus={};
+await listeners.action(clicked);
+assert.match(notices.pop(),/入库状态/);
+assert.equal(prepares,1);assert.deepEqual(popups,[]);assert.deepEqual(windows,[]);
+liveStatus=empty;
+const toolbarFetch=globalThis.fetch;
+globalThis.fetch=async (url,options)=>{
+  const response=await toolbarFetch(url,options);
+  if(url.endsWith('/bridge/work-status'))activeUrl='https://www.pixiv.net/artworks/999';
+  return response;
+};
+await listeners.action(clicked);
+assert.match(notices.pop(),/标签页已变化/);
+assert.equal(prepares,1);assert.deepEqual(popups,[]);assert.deepEqual(windows,[]);
+activeUrl=clicked.url;
+globalThis.fetch=toolbarFetch;
+await listeners.action(clicked);
+assert.equal(prepares,2);assert.deepEqual(popups,[]);assert.deepEqual(windows,[]);
+assert.equal(badge,'');
+await listeners.menu({menuItemId:'work-panel'},clicked);
+assert.deepEqual(popups.splice(0),[{tabId:3,popup:'work.html'},5,{tabId:3,popup:''}]);
+assert.equal(prepares,2);
+// A standalone panel must still read and submit the original tab while it has focus.
+chrome.action.openPopup=async()=>{throw Error('unavailable')};
+liveStatus={...empty,drafts:['waiting']};
+await listeners.action(clicked);
+assert.equal(windows.length,1);
+assert.equal(windows[0].url,panel.url+'?tab=3');
+assert.equal(popups.at(-1).popup,'');
+const standalone={...panel,url:windows[0].url};
+assert.equal(listeners.message({type:'work-preview'},{...panel,url:'https://example.org/work.html?tab=3'},()=>{}),false);
+chrome.tabs.query=async options=>options.active?[{id:99,url:standalone.url}]:toolTabs(options);
+chrome.tabs.get=async id=>({...clicked,id});
+const loaded=await message({type:'work-preview'},standalone);
+assert.equal(loaded.tab.id,3);
+assert.equal((await message({...pick,signature:loaded.signature},standalone)).ok,true);
+assert.equal(prepares,3);
+chrome.tabs.get=async id=>({...clicked,id,active:false});
+assert.match((await message({...pick,signature:loaded.signature},standalone)).error,/已切换/);
+assert.equal(prepares,3);
 chrome.tabs.query=toolTabs;chrome.scripting.executeScript=discoveryScript;globalThis.fetch=offline;
 // A tool moved to another port supplies fresh connection information automatically.
+const other={...info,mode:'web',origin:'http://127.0.0.1:19123'};
+globalThis.fetch=async()=>Response.json({desktop:true});
+await message({type:'mfm-discovered',...other},{id:chrome.runtime.id,tab:{url:other.origin+'/'}});
+assert.equal(config.origin,info.origin,'A browser tab must not replace a live desktop pairing');
+const dual=await message({type:'work-select',origin:other.origin},panel);
+assert.equal(dual.ok,true);
+await message({type:'mfm-discovered',...info},{id:chrome.runtime.id,tab:{url:info.origin+'/connect-chrome'}});
+assert.equal(config.origin,other.origin,'Background discovery must preserve a chosen destination');
+const sentTo=[];
+globalThis.fetch=async(url,options)=>{
+  if(url.endsWith('/bridge/show-desktop')) sentTo.push(new URL(url).origin);
+  return Response.json({shown:true});
+};
+const desktopSocket=sockets.find(s=>s.url.startsWith(info.origin.replace('http:','ws:')));
+const webSocket=sockets.find(s=>s.url.startsWith(other.origin.replace('http:','ws:')));
+desktopSocket.onmessage({data:JSON.stringify({type:'show'})});
+webSocket.onmessage({data:JSON.stringify({type:'show'})});
+await settle();
+assert.deepEqual(sentTo.sort(),[info.origin,other.origin].sort());
+// Commands from each ball retain its own endpoint while the popup is set to web.
+const captures=[];
+chrome.tabs.query=async options=>options.active?[{id:3,url:activeUrl}]:toolTabs(options);
+chrome.scripting.executeScript=async options=>options.target.tabId===3 ? [{result:{
+  source_url:activeUrl,assets:[pages[0]],title:'Fixture',author:{name:'A'},page_count:1}}] : discoveryScript(options);
+globalThis.fetch=async url=>{
+  if(url.startsWith('https:'))return new Response('fixture');
+  if(url.endsWith('/bridge/prepare'))captures.push(new URL(url).origin);
+  return Response.json(url.endsWith('/bridge/prepare')?{upload_id:'fixture'}:{shown:true});
+};
+desktopSocket.onmessage({data:JSON.stringify({type:'capture'})});
+webSocket.onmessage({data:JSON.stringify({type:'capture'})});
+await settle();
+assert.deepEqual(captures.sort(),[info.origin,other.origin].sort());
+chrome.tabs.query=toolTabs;
+chrome.scripting.executeScript=discoveryScript;
+const stale=await message({...pick,origin:info.origin},panel);
+assert.match(stale.error,/连接已变化/);
+await message({type:'work-select',origin:info.origin},panel);
+webSocket.close();
+await settle();
+globalThis.fetch=offline;
 info={...info,origin:'http://127.0.0.1:19328',key:'replacement-key-'.repeat(4)};
 const updated=await message({type:'mfm-discovered',...info},{id:chrome.runtime.id,tab:{url:info.origin+'/'}});
 assert.equal(updated.phase,'connected');assert.equal(config.origin,info.origin);assert.equal(config.key,info.key);
@@ -213,7 +353,7 @@ const unavailable=await message({type:'mfm-connection-status',retry:true});
 assert.equal(unavailable.phase,'error');assert.match(unavailable.message,/本地服务无法访问/);
 assert.equal(optionsOpened,0);
 // Recognized old pages must produce an actionable diagnosis, not an endless search.
-toolOpen=true;failSocket=false;info={origin:info.origin,application:'media-files-manager',legacy:true};
+toolOpen=true;info={origin:info.origin,application:'media-files-manager',legacy:true};
 const legacy=await message({type:'mfm-connection-status',retry:true});
 assert.equal(legacy.phase,'error');assert.match(legacy.message,/旧版本服务/);
 // A host-permission rejection must also be reported, rather than swallowed.
@@ -221,4 +361,15 @@ toolOpen=true;delete config.origin;delete config.key;
 chrome.scripting.executeScript=async()=>{throw new Error('Cannot access contents of the page');};
 const blocked=await message({type:'mfm-connection-status',retry:true});
 assert.equal(blocked.phase,'error');assert.match(blocked.message,/Cannot access contents/);
+// Simulate a fresh service worker at next browser startup, with no loopback tabs.
+Object.assign(config,{...originalPeer,peer_desktop:originalPeer});
+delete config.peer_web;
+toolOpen=false;failSocket=false;
+const socketsBefore=sockets.length;
+await import(pathToFileURL(path.join(root,'app/extension/background.js')).href+'?restart');
+await settle();
+assert.equal(sockets.length,socketsBefore+1);
+assert.equal(new URL(sockets.at(-1).url).port,'19327');
+assert.equal((await message({type:'mfm-connection-status'})).phase,'connected');
+assert.equal(optionsOpened,0);
 console.log('Automatic discovery: first connection, port change, source validation and failure diagnostics passed');

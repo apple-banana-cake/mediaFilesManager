@@ -21,6 +21,7 @@ __pycache__/
 /app/*.spec
 /build/
 /dist/
+/.android-signing/
 
 # Local development notes
 /TASK.md

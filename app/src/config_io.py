@@ -10,7 +10,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from . import paths, settings
+from . import group_files, media_storage, paths, settings
 from .importer import thumbnail_path
 
 FORMAT_VERSION = 1
@@ -18,6 +18,30 @@ MANIFEST_NAME = "manifest.json"
 DB_NAME = "library.db"
 SETTINGS_NAME = "settings.json"
 THUMBS_PREFIX = "thumbs/"
+
+
+def _retain_local_encodings(database, candidate):
+    """An older snapshot can describe a PNG that is now stored as a WebP."""
+    for stored in database.converted_media():
+        if not stored["sha256"] or stored["converted_ext"] not in (None, ".webp", ".avif"):
+            continue
+        old = candidate.get_media_by_sha256(stored["sha256"])
+        if not old or old["sha256"] != stored["sha256"] or old["lossy_sha256"]:
+            continue
+        changed_path = old["rel_path"] != stored["rel_path"]
+        try:
+            if changed_path and (os.path.lexists(group_files.media_path(old["rel_path"])) or
+                                 candidate.get_media_by_rel_path(stored["rel_path"])):
+                continue
+            current, info = media_storage.library_file(paths.from_rel(stored["rel_path"]))
+            if info.st_size != stored["lossy_size"] or paths.sha256_prefix(current, 64) != stored["lossy_sha256"]:
+                continue
+        except (ValueError, OSError, RuntimeError):
+            continue
+        if candidate.prepare_lossy_replace(old["id"], old["rel_path"], stored["sha256"], stored["file_size"],
+                                           stored["lossy_sha256"], stored["lossy_size"], stored["converted_ext"]):
+            candidate.finish_lossy_replace(old["id"], stored["lossy_sha256"], True,
+                                           stored["rel_path"] if changed_path else None)
 
 
 def _timestamp() -> str:
@@ -110,7 +134,7 @@ def export_config(database, zip_path, include_thumbs=True,
         database.snapshot_to(snapshot)
 
         settings_snapshot = tmp / SETTINGS_NAME
-        portable_settings = {**settings.load(), "media_lossy_enabled": False}
+        portable_settings = {**settings.load(), **settings.SAFE_ENCODING}
         settings_snapshot.write_text(json.dumps(portable_settings, ensure_ascii=False, indent=2), encoding="utf-8")
 
         stats = database.export_stats()
@@ -208,7 +232,10 @@ def import_config_replace(database, zip_path, progress_cb=None) -> dict:
         # Migrate/validate the candidate before touching the live configuration.
         from .db import Database
         candidate = Database(source_db)
-        candidate.close()
+        try:
+            _retain_local_encodings(database, candidate)
+        finally:
+            candidate.close()
         previous_folders = database.registered_group_folders()
         database.snapshot_to(backup_db)
         if settings_existed:
@@ -228,9 +255,9 @@ def import_config_replace(database, zip_path, progress_cb=None) -> dict:
                 if not isinstance(loaded, dict):
                     raise ValueError("设置文件必须是 JSON 对象")
                 # Consent belongs to the active library, never to an imported ZIP.
-                settings.save({**loaded, "media_lossy_enabled": False})
+                settings.save({**loaded, **settings.SAFE_ENCODING})
             else:
-                settings.set("media_lossy_enabled", False)
+                settings.update(settings.SAFE_ENCODING)
             if progress_cb:
                 progress_cb(2, 3, "正在恢复缩略图")
             shutil.rmtree(paths.THUMBS_DIR, ignore_errors=True)

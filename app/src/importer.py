@@ -243,7 +243,8 @@ def delete_thumbnail(media_id):
 # ------------------------------------------------------------ 导入
 def import_files(database, files, target_subdir="", mode="copy",
                  progress_cb=None, cancel_event=None, metadata_roots=None,
-                 recognize_folders=True, annotations=None, animation_files=(), *, defer_finish=False, batch_id=None):
+                 recognize_folders=True, annotations=None, animation_files=(), *, defer_finish=False, batch_id=None,
+                 copy_stage=None):
     """把文件导入 media 目录。返回统计字典。"""
     subdir = sanitize_subdir(target_subdir)
     if subdir and database.is_group_directory(subdir.split('/')[0]):
@@ -274,7 +275,7 @@ def import_files(database, files, target_subdir="", mode="copy",
         try:
             metadata = (annotations.get(str(source)) if annotations is not None else
                         metadata_for_file(source, metadata_roots) if recognize_folders else None)
-            result = _import_one(database, source, subdir, mode, source in animation_files, batch_id)
+            result = _import_one(database, source, subdir, mode, source in animation_files, batch_id, copy_stage)
             stats["file_ids"][str(source)] = result["media_id"]
             if metadata:
                 apply_metadata(database, result["media_id"], metadata)
@@ -295,7 +296,22 @@ def import_files(database, files, target_subdir="", mode="copy",
     return stats
 
 
-def _import_one(database, source: Path, subdir: str, mode: str, is_animation=False, batch_id=None):
+def _copy_media(source, dest, copy_stage):
+    if copy_stage is None:
+        shutil.copy2(source, dest)
+        return
+    # Uploads and media live on the same library volume. Publish only a
+    # complete copy, so a crash never leaves a truncated media file to scan.
+    partial = copy_stage / "copy.tmp"
+    partial.unlink(missing_ok=True)
+    shutil.copy2(source, partial)
+    if dest.exists():
+        raise FileExistsError("目标路径已被占用，请重试导入")
+    partial.replace(dest)
+
+
+def _import_one(database, source: Path, subdir: str, mode: str, is_animation=False, batch_id=None,
+                copy_stage=None):
     if not source.is_file():
         raise FileNotFoundError(f"文件不存在：{source}")
 
@@ -342,11 +358,19 @@ def _import_one(database, source: Path, subdir: str, mode: str, is_animation=Fal
     if existing:
         original = group_files.media_path(existing["rel_path"])
         if not original.exists():
+            restored_rel = None
+            if existing["converted_ext"] and digest == existing["sha256"]:
+                if source.suffix.lower() not in (".jpg", ".jpeg", ".png", ".gif"):
+                    raise ValueError("请使用原件的正确扩展名恢复媒体")
+                original = original.with_suffix(source.suffix.lower())
+                restored_rel = paths.to_rel(original)
+                if os.path.lexists(original) or database.get_media_by_rel_path(restored_rel):
+                    raise FileExistsError("原件恢复位置已被占用")
             database.check_media_parent(original.parent)
             original.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, original)
+            _copy_media(source, original, copy_stage)
             if existing["lossy_sha256"] and digest == existing["sha256"]:
-                database.finish_lossy_replace(existing["id"], existing["lossy_sha256"], False)
+                database.finish_lossy_replace(existing["id"], existing["lossy_sha256"], False, restored_rel)
             database.set_missing([existing["id"]], False)
         database.set_content_hash(existing["id"], digest)
         if media_type == "animation" and existing["media_type"] in ("image", "video"):
@@ -382,7 +406,7 @@ def _import_one(database, source: Path, subdir: str, mode: str, is_animation=Fal
                 fallback = True
         else:
             try:
-                shutil.copy2(source, dest)
+                _copy_media(source, dest, copy_stage)
             except OSError as exc:
                 raise RuntimeError(f"复制失败：{exc}") from exc
 

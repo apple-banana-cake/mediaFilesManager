@@ -3,6 +3,7 @@ from .. import importer
 from ..folder_rules import metadata_for_file
 from .links import fetch_icon
 from .capture import CaptureService
+from . import import_drafts
 
 class EditorService(CaptureService):
     @staticmethod
@@ -41,6 +42,9 @@ class EditorService(CaptureService):
                     tags=[dict(name=t,category_name="") for t in meta.get("tags",[])],
                     authors=[dict(name=a,platforms=meta.get("platforms",[])) for a in meta.get("authors",[])]))
             upload["files"] = [upload["root"] / row["file"] for row in rows]
+            if not upload.get("sealed"):
+                import_drafts.save_members(upload)
+                upload["sealed"] = True
             return dict(items=rows,upload_id=uid,captured=False,group_mode="individual",
                         group_name=rows[0]['original_name'] if rows else "导入作品")
 
@@ -50,11 +54,16 @@ class EditorService(CaptureService):
             upload = self.uploads.get(uid)
             if not upload or upload["state"] != "uploading":
                 raise ValueError("导入草稿不可编辑")
-            if "editor_progress" in upload or "unfinished_import" in upload:
+            if any(key in upload for key in ("editor_progress", "unfinished_import", "resume")):
                 raise ValueError("此批次已开始入库，请重试保存或取消剩余整理。")
             for i, path in enumerate(upload["files"]):
                 if path.relative_to(upload["root"]).as_posix() == filename:
                     upload["files"].pop(i)
+                    try:
+                        import_drafts.save_members(upload)
+                    except Exception:
+                        upload["files"].insert(i, path)
+                        raise
                     return {}
             raise ValueError("该文件不在本次导入列表中")
 
@@ -71,21 +80,32 @@ class EditorService(CaptureService):
         del upload["unfinished_import"]
         return result
 
+    def save_import_progress(self, upload, result):
+        upload["editor_progress"] = (result, self.db.annotation_snapshot(result["imported"]))
+        import_drafts.mark_progress(upload, result["batch_id"], upload["editor_progress"])
+        upload.pop("resume", None)
+
     def import_upload_files(self, upload, files, subdir, progress, cancel, *, annotations=None, previous=None):
         if "unfinished_import" in upload:
             return self.finish_interrupted_import(upload)
+        batch_id = previous["batch_id"] if previous else self.db.begin_import_batch()
+        if annotations is None:
+            upload["resume"] = import_drafts.mark_progress(upload, batch_id, upload.get("editor_progress"))
         result = importer.import_files(self.db, files, subdir, "copy", progress, cancel,
                                        recognize_folders=False, animation_files=upload.get("animation_files", ()),
                                        annotations=annotations, defer_finish=True,
-                                       batch_id=previous["batch_id"] if previous else None)
+                                       batch_id=batch_id, copy_stage=upload["root"].parent)
         if previous:
             for field in ("imported", "duplicates", "fallback"):
                 result[field] = previous[field] + result[field]
             result["file_ids"] = {**previous["file_ids"], **result["file_ids"]}
             result["total"] = previous["total"]
+        if annotations is None:
+            self.save_import_progress(upload, result)
         try:
             self.db.finish_import_batch(result["batch_id"], result)
         except Exception:
+            upload.pop("editor_progress", None)
             upload["unfinished_import"] = (result, self.db.annotation_snapshot(result["imported"]))
             raise
         return result
@@ -158,6 +178,10 @@ class EditorService(CaptureService):
                 self.refresh_icons()
                 return dict(saved=mids,tag_map=tag_map)
             drafts_by_path = {str(files[row["file"]]): row for row in items}
+            if "resume" in upload:
+                recovered = import_drafts.resume_progress(self.db, upload, drafts_by_path)
+                upload["editor_progress" if recovered[0]["retry_files"] else "unfinished_import"] = recovered
+                del upload["resume"]
             previous = upload.get("editor_progress")
             if previous:
                 prior, snapshot = previous
@@ -174,7 +198,8 @@ class EditorService(CaptureService):
             else:
                 result = prior
             if result["retry_files"]:
-                upload["editor_progress"] = (result, self.db.annotation_snapshot(result["imported"]))
+                if "editor_progress" not in upload:
+                    upload["editor_progress"] = (result, self.db.annotation_snapshot(result["imported"]))
                 return {k: v for k, v in result.items() if k not in ("retry_files", "file_ids")}
             imported=set(result["imported"])
             pending_edits = imported.copy()
@@ -238,10 +263,13 @@ class EditorService(CaptureService):
             except Exception:
                 # Files are already imported; keep their records and report the metadata failure.
                 # The user can reopen those IDs in the editor, with all staging files retained.
-                upload["editor_progress"] = (result, self.db.annotation_snapshot(result["imported"]))
+                self.save_import_progress(upload, result)
                 raise ValueError("文件已导入，整理信息尚未完成。请保留草稿并重试。")
             try:
                 if group_mode == "group":
+                    # Group creation can move multiple files. Recover the metadata
+                    # already committed above if this process stops during that move.
+                    self.save_import_progress(upload, result)
                     member_ids = [result["file_ids"][path] for path in drafts_by_path]
                     capture = upload.get("capture")
                     metadata = None
@@ -252,7 +280,7 @@ class EditorService(CaptureService):
                                                           include_existing_ungrouped=include_existing, metadata=metadata)
                     result.update(outcome)
             except Exception:
-                upload["editor_progress"] = (result, self.db.annotation_snapshot(result["imported"]))
+                self.save_import_progress(upload, result)
                 raise ValueError('媒体已导入，但作品分组失败。请保留草稿并重试。')
             if upload.get('capture'):
                 self.diagnostics.event('capture.saved',capture_id=upload.get('capture_id') or uid,metrics=dict(new=len(imported),duplicates=len(result.get('duplicates',[])),published_at=any(r.get('published_at') for r in items)))
@@ -297,6 +325,10 @@ class EditorService(CaptureService):
                 conflicts = self.db.changed_import_tags(versions)
                 if conflicts:
                     return {"tag_conflicts": conflicts}
+            if not upload.get("sealed"):
+                import_drafts.save_members(upload)
+                upload["sealed"] = True
+            import_drafts.save_editor(upload, body)
             task = self.submit("导入并保存整理信息", import_draft, writes_tags=True)
             upload["state"] = "importing"
             self.tasks[task["task_id"]]["on_cancel"] = reopen_draft

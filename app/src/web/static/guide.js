@@ -26,7 +26,7 @@
   }
   function link(id, title, className) {
     const node = el('a', title, className);
-    node.href = '#' + encodeURIComponent(id);
+    node.href = id.startsWith('search=') ? '#search=' + encodeURIComponent(id.slice(7)) : '#' + encodeURIComponent(id);
     return node;
   }
   function heading(title) {
@@ -39,19 +39,94 @@
     header.append(heading(title), el('p', description));
     return header;
   }
+  const quickLinks = [
+    ['localImport', '导入文件'], ['extension', '安装浏览器插件'], ['libraryAI', 'AI 批量打标'],
+    ['merge', '合并标签'], ['similar', '图片查重'], ['recovery', '恢复误删']
+  ];
+  const icons = {
+    importing: 'M12 3v12m-5-5 5 5 5-5M4 14v5q0 2 2 2h12q2 0 2-2v-5',
+    webCapture: 'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm-2 5h20M6 6.5h.1m3 0h.1M9 14l3 3 4-5',
+    ai: 'M10 5q1 8 8 9-7 1-8 8-1-7-8-8 7-1 8-9Zm8-3v7m-3.5-3.5h7',
+    library: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
+    editing: 'm5 14 11-11q1-1 2 0l3 3q1 1 0 2L10 19l-7 2Zm9-9 5 5M5 14l5 5',
+    organizing: 'M3 3h9l9 9q1 1 0 2l-7 7q-1 1-2 0l-9-9ZM10 8a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z',
+    viewing: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM10 8l6 4-6 4Z',
+    groups: 'm2 7 10-5 10 5-10 5Zm0 5 10 5 10-5M2 17l10 5 10-5',
+    people: 'M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21q0-7 8-7t8 7Z',
+    backup: 'M3 4h18v5H3zM5 9v11h14V9m-10 4h6',
+    maintenance: 'M21 7a6 6 0 0 1-8 7l-7 7a2.1 2.1 0 0 1-3-3l7-7a6 6 0 0 1 7-8l-4 4 4 4Z',
+    basics: 'M3 4h18v13H3zM12 17v4m-5 0h10M7 8h5'
+  };
+  function icon(id) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const path = document.createElementNS(svg.namespaceURI, 'path');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    path.setAttribute('d', icons[id]);
+    svg.append(path);
+    return svg;
+  }
+
   function trail(chapter) {
     const nav = el('nav', '', 'guide-breadcrumb');
     nav.setAttribute('aria-label', '当前位置');
     nav.append(link('home', '手册首页'));
     if (chapter) nav.append(el('span', '›'), link(chapter.id, chapter.title));
+    if (history.state?.fromSearch) {
+      nav.append(link(history.state.fromSearch, '← 返回搜索结果', 'guide-return'));
+    }
     return nav;
   }
-  function recipeList(recipes) {
+
+  // Match familiar names as well as the exact wording in the guide.
+  // Fold full-width keys only. Normalizing the whole excerpt expands “…” into three
+  // characters and moves the highlight away from the word in the original text.
+  const normalize = value => value.replace(/[！-～]/g, c => c.normalize('NFKC')).toLowerCase();
+  const index = [...entries.values()].map(({chapter, recipe}) => {
+    const {title, summary, steps, keywords, protocols, captureSites, note, id, questions = []} = recipe;
+    const passages = [summary, ...steps, note, ...[protocols, captureSites].flat(Infinity)].filter(Boolean);
+    const questionStart = passages.length;
+    for (const [question, answer] of questions) passages.push(question + ' ' + answer);
+    passages.push(...window.guideImages[id]);
+    const text = passages.map(normalize);
+    return {recipe, chapter, passages, text, questionStart, fields:[title, keywords || '', chapter.title].map(normalize)};
+  });
+
+  function highlight(node, value, terms) {
+    if (!terms.length) {
+      node.textContent = value;
+      return;
+    }
+    const lower = normalize(value);
+    let start = 0;
+    while (start < lower.length) {
+      let found = lower.length, length = 0;
+      for (const term of terms) {
+        const at = lower.indexOf(term, start);
+        if (at >= 0 && (at < found || (at === found && term.length > length))) {
+          found = at;
+          length = term.length;
+        }
+      }
+      node.append(value.slice(start, found));
+      if (!length) break;
+      node.append(el('mark', value.slice(found, found + length)));
+      start = found + length;
+    }
+  }
+
+  function recipeList(rows, terms = []) {
     const list = el('ul', '', 'recipe-list');
-    for (const recipe of recipes) {
+    for (const {recipe, chapter, snippet, question} of rows) {
       const item = el('li');
       const a = link(recipe.id, '');
-      a.append(el('span', recipe.title), el('small', recipe.summary));
+      if (question >= 0) a.dataset.question = question;
+      if (chapter) a.append(el('small', chapter.title, 'result-chapter'));
+      const title = el('span');
+      const summary = el('small');
+      highlight(title, recipe.title, terms);
+      highlight(summary, snippet || recipe.summary, terms);
+      a.append(title, summary);
       item.append(a);
       list.append(item);
     }
@@ -65,12 +140,17 @@
   function updateContents(activeChapter, id) {
     const list = document.querySelector('#guide-sections');
     list.replaceChildren();
+    const homeItem = el('li');
+    homeItem.append(link('home', '手册首页'));
+    list.append(homeItem);
     for (const chapter of chapters) {
       const item = el('li');
       const a = link(chapter.id, chapter.title);
+      a.prepend(icon(chapter.id));
       if (chapter.id === id) a.setAttribute('aria-current', 'page');
       item.append(a);
       if (chapter === activeChapter) {
+        item.className = 'current-chapter';
         const topics = el('ul');
         for (const recipe of chapter.recipes) {
           const child = el('li');
@@ -83,15 +163,44 @@
       }
       list.append(item);
     }
+    const toc = outline.parentElement;
+    const current = list.querySelector('[aria-current]');
+    toc.scrollTop = current ? Math.max(0, current.offsetTop - toc.clientHeight / 2) : 0;
+  }
+
+  function shortcuts() {
+    const group = el('div', '', 'guide-shortcuts');
+    for (const [id, title] of quickLinks) group.append(link(id, title));
+    return group;
   }
 
   function home(missing) {
-    page.append(intro('媒体管理使用手册', missing ? '这个条目已不存在。可以从目录选择操作，或搜索功能名称。' : '按任务查找操作方法。每个条目都附有可以逐张翻看的步骤图。'));
-    const index = el('div', '', 'guide-index');
+    if (missing) page.append(el('p', '未找到这个条目。请从目录选择操作，或在上方搜索。'));
+    const header = document.querySelector('#guide-home').content.cloneNode(true);
+    header.querySelector('.guide-shortcuts').replaceWith(shortcuts());
+    const bar = el('div', '', 'guide-index-heading');
+    const expand = el('button');
+    expand.setAttribute('aria-controls', 'guide-topics');
+    const topics = el('div', '', 'guide-index');
+    topics.id = 'guide-topics';
+    function showAll(all) {
+      topics.classList.toggle('expanded', all);
+      expand.setAttribute('aria-expanded', String(all));
+      expand.textContent = all ? '收起目录' : '展开全部 ' + entries.size + ' 项';
+    }
+    showAll(Boolean(history.state?.allTopics));
+    expand.addEventListener('click', () => {
+      const allTopics = !topics.classList.contains('expanded');
+      history.replaceState({...history.state, allTopics}, '');
+      showAll(allTopics);
+    });
+    bar.append(el('h2', '按主题浏览'), expand);
     for (const chapter of chapters) {
       const section = el('section');
       const title = el('h2');
-      title.append(link(chapter.id, chapter.title));
+      const a = link(chapter.id);
+      a.append(icon(chapter.id), chapter.title, el('small', '全部 ' + chapter.recipes.length + ' 项 ›'));
+      title.append(a);
       const list = el('ul');
       for (const recipe of chapter.recipes) {
         const item = el('li');
@@ -99,9 +208,9 @@
         list.append(item);
       }
       section.append(title, list);
-      index.append(section);
+      topics.append(section);
     }
-    page.append(index);
+    page.append(header, bar, topics);
   }
 
   function gallery(id, captions) {
@@ -177,52 +286,163 @@
     return figure;
   }
 
+  function instructions(text) {
+    const item = el('li');
+    for (const part of text.split(/(「[^」]+」)/g)) {
+      if (part.startsWith('「')) item.append(el('strong', part));
+      else item.append(part);
+    }
+    return item;
+  }
+
+  function jump(target, label) {
+    const button = el('button', label);
+    button.type = 'button';
+    button.addEventListener('click', () => {
+      if (target.tabIndex < 0) target.tabIndex = -1;
+      target.focus({preventScroll:true});
+      target.scrollIntoView({block:'start'});
+    });
+    return button;
+  }
+
+  const relatedTopics = {
+    localImport:['folderMarks','saveMode','importBatches'], extension:['extensionWork','floating','captureShortcut'],
+    extensionWork:['extension','captureQueue','importMembers'], capture:['extension','extensionWork','captureQueue'],
+    aiConnections:['aiTagging','libraryAI','aiUsage'], libraryAI:['aiConnections','aiUsage','aiTaxonomy'],
+    aiUsage:['aiConnections','libraryAI','aiTagOrganize'], aiTagging:['aiUsage','aiTaxonomy','libraryAI'],
+    aiTagOrganize:['tagClassification','merge','aiUsage'], merge:['aliases','aiTagOrganize','categoryMove'],
+    backupConfig:['exportMedia','restoreConfig','exportJSON'], recovery:['pathScan','restoreConfig','backupConfig'],
+    similar:['threshold','recovery','backupConfig'], groupCreate:['saveMode','groupMembers','vertical']
+  };
+
   function showRecipe(chapter, recipe) {
     const article = el('article', '', 'guide-article');
     article.id = recipe.id;
-    article.append(heading(recipe.title), el('p', recipe.summary), el('h2', '操作步骤'));
+    const stepsTitle = el('h2', '操作步骤');
+    const imagesTitle = el('h2', '步骤图');
+    const captions = window.guideImages[recipe.id];
+    const jumps = el('div', '', 'guide-jumps');
+    jumps.append(jump(imagesTitle, '查看步骤图（' + captions.length + '）↓'));
+    article.append(heading(recipe.title), el('p', recipe.summary, 'guide-summary'), jumps, stepsTitle);
     const steps = el('ol');
-    for (const step of recipe.steps) steps.append(el('li', step));
+    for (const step of recipe.steps) steps.append(instructions(step));
     article.append(steps);
-    if (recipe.note) article.append(el('blockquote', recipe.note));
+    if (recipe.note) {
+      const note = el('aside', '', 'guide-note');
+      note.append(el('strong', '提示'), el('p', recipe.note));
+      article.append(note);
+    }
+    if (recipe.questions) {
+      const heading = el('h2', '常见问题');
+      const faq = el('div', '', 'guide-questions');
+      let target = heading;
+      recipe.questions.forEach(([question, answer], i) => {
+        const item = el('details');
+        const label = el('summary', question);
+        item.append(label, el('p', answer));
+        faq.append(item);
+        if (i === history.state?.question) {
+          item.open = true;
+          target = label;
+        }
+      });
+      jumps.append(jump(target, target === heading ? '常见问题 ↓' : '查看匹配的问题 ↓'));
+      article.append(heading, faq);
+    }
+    imagesTitle.append(jump(stepsTitle, '回到步骤 ↑'));
+    article.append(imagesTitle, gallery(recipe.id, captions));
+
     if (recipe.captureSites) {
-      article.append(el('h2','每种媒体会获取什么'));
+      const sitesTitle = el('h2','各网站支持的媒体格式');
+      jumps.append(jump(sitesTitle, '查看网站与格式 ↓'));
+      const sites = el('div', '', 'guide-jumps');
+      article.append(sitesTitle, sites);
       for (const [site, fields, formats] of recipe.captureSites) {
-        const list=el('dl','','guide-protocols');
-        for (const [format, result] of formats) list.append(el('dt',format),el('dd',result));
-        article.append(el('h3',site),el('p',fields),list);
+        const title = el('h3', site);
+        if (recipe.captureSites.length > 1) sites.append(jump(title, site));
+        const list = el('dl', '', 'guide-protocols');
+        for (const [format, result] of formats) list.append(el('dt', format), el('dd', result));
+        article.append(title, el('p', fields), list);
       }
     }
     if (recipe.protocols) {
+      const title = el('h2', '各接口的作用与区别');
+      jumps.append(jump(title, '查看接口区别 ↓'));
       const list = el('dl', '', 'guide-protocols');
       for (const [name, description] of recipe.protocols) list.append(el('dt',name), el('dd',description));
-      article.append(el('h2','各接口的作用与区别'), list);
+      article.append(title, list);
     }
-    const captions = window.guideImages[recipe.id];
-    if (captions?.length) article.append(el('h2', '步骤图'), gallery(recipe.id, captions));
+    const related = el('nav', '', 'guide-related');
+    related.setAttribute('aria-label', '相关操作');
+    const neighbors = chapter.recipes.filter(r => r !== recipe).map(r => r.id);
+    for (const id of relatedTopics[recipe.id] || neighbors.slice(0, 3)) {
+      related.append(link(id, entries.get(id).recipe.title));
+    }
+    const title = el('h2', '相关操作');
+    title.append(jump(article, '回到顶部 ↑'));
+    article.append(title, related);
     page.append(trail(chapter), article);
   }
-  function search(words) {
-    const terms = words.toLowerCase().split(/\s+/).filter(Boolean);
+
+  function findResults(terms) {
     const matches = [];
-    for (const {chapter, recipe} of entries.values()) {
-      const captions = window.guideImages[recipe.id] || [];
-      const text = [chapter.title, recipe.title, recipe.summary, ...recipe.steps, recipe.note, ...(recipe.protocols||[]).flat(), ...(recipe.captureSites||[]).flat(Infinity), ...captions].join(' ').toLowerCase();
-      if (!terms.every(term => text.includes(term))) continue;
-      const title = recipe.title.toLowerCase();
-      matches.push({recipe, titleMatches: terms.filter(term => title.includes(term)).length});
+    for (const {recipe, chapter, passages, text, fields, questionStart} of index) {
+      const [title, keywords, category] = fields;
+      let score = 0;
+      for (const word of terms) {
+        const weight = title.includes(word) ? 12 : keywords.includes(word) ? 9 :
+          category.includes(word) ? 6 : text[0].includes(word) ? 4 : text.some(s => s.includes(word)) ? 1 : 0;
+        if (!weight) { score = 0; break; }
+        score += weight;
+      }
+      if (!score) continue;
+      // Prefer a single passage containing all words and center the excerpt on its first match.
+      let best = 0, hits = 0;
+      text.forEach((s, i) => {
+        const n = terms.filter(t => s.includes(t)).length;
+        if (n > hits) { best = i; hits = n; }
+      });
+      const positions = terms.map(t => text[best].indexOf(t)).filter(at => at >= 0);
+      const passage = passages[best];
+      const start = positions.length && passage.length > 82 ? Math.max(0, Math.min(...positions) - 24) : 0;
+      const snippet = (start ? '…' : '') + passage.slice(start, start + 82) + (passage.length > start + 82 ? '…' : '');
+      const position = best - questionStart;
+      const question = recipe.questions?.[position] ? position : -1;
+      matches.push({recipe, chapter, snippet, question, score:score + hits});
     }
-    matches.sort((a, b) => b.titleMatches - a.titleMatches);
-    page.append(intro('搜索结果', matches.length ? '找到 ' + matches.length + ' 项操作。' : '没有找到相关操作。试试界面上的按钮名称，或缩短关键词。'), recipeList(matches.map(match => match.recipe)));
+    return matches.sort((a, b) => b.score - a.score);
   }
+
+  function search(words) {
+    const clean = normalize(words).replace(/怎么做|怎么办|怎么|怎样|如何|在哪[里儿]?|能不能|请问|我想|我要|[「」?,。]/g, ' ')
+      .replace(/([a-z0-9])(?=\p{Script=Han})|(\p{Script=Han})(?=[a-z0-9])/gu, '$1$2 ').trim();
+    let terms = [...new Set(clean.split(/\s+/).filter(Boolean))];
+    let matches = findResults(terms);
+    if (!matches.length && Intl.Segmenter) {
+      const segmenter = new Intl.Segmenter('zh-CN', {granularity:'word'});
+      terms = [...new Set([...segmenter.segment(clean)].filter(s => s.isWordLike && !/^(的|了|吗|把|给|用|在|想)$/.test(s.segment)).map(s => s.segment))];
+      matches = findResults(terms);
+    }
+    const header = intro('搜索结果', matches.length ? '找到 ' + matches.length + ' 项操作' :
+      '没有找到匹配的操作。试试更短的词，或点击下方的常用操作。');
+    header.lastChild.setAttribute('role', 'status');
+    page.append(header);
+    if (matches.length) page.append(recipeList(matches, terms));
+    else page.append(shortcuts(), link('home', '浏览全部主题 →', 'guide-all'));
+  }
+
   function showPage(focus = false) {
     let id = location.hash.slice(1);
     try { id = decodeURIComponent(id); } catch {}
     const searching = id.startsWith('search=');
-    query.value = searching ? id.slice(7) : '';
+    const value = searching ? id.slice(7, 167) : '';
+    if (query.value !== value) query.value = value;
+    const atHome = !searching && !entries.has(id) && !chaptersById.has(id);
+    document.body.classList.toggle('guide-landing', atHome);
     page.replaceChildren();
-    updateContents(entries.get(id)?.chapter || chaptersById.get(id), id);
-    if (focus && compact.matches) outline.open = false;
+    if (!atHome) updateContents(entries.get(id)?.chapter || chaptersById.get(id), id);
+    if (compact.matches) outline.open = false;
     if (searching) {
       search(query.value);
     } else if (entries.has(id)) {
@@ -230,16 +450,15 @@
       showRecipe(chapter, recipe);
     } else if (chaptersById.has(id)) {
       const chapter = chaptersById.get(id);
-      page.append(trail(), intro(chapter.title, '选择要查看的操作。'), recipeList(chapter.recipes));
+      page.append(trail(), intro(chapter.title, chapter.recipes.length + ' 项操作'),
+        recipeList(chapter.recipes.map(recipe => ({recipe}))));
     } else {
       home(Boolean(id && id !== 'home'));
     }
     const title = page.querySelector('h1');
-    document.title = title.textContent + ' · 媒体管理';
-    if (focus) {
-      window.scrollTo(0, 0);
-      title.focus({preventScroll: true});
-    }
+    document.title = (atHome ? '使用手册' : title.textContent + ' · 使用手册') + ' · 媒体管理';
+    window.scrollTo(0, history.state?.top || 0);
+    if (focus) title.focus({preventScroll:true});
   }
   function updateSearch() {
     const value = query.value;
@@ -250,7 +469,38 @@
   }
   query.addEventListener('input', event => { if (!event.isComposing) updateSearch(); });
   query.addEventListener('compositionend', updateSearch);
-  query.form.addEventListener('submit', event => { event.preventDefault(); updateSearch(); });
+  query.form.addEventListener('submit', event => {
+    event.preventDefault();
+    updateSearch();
+    page.querySelector('.recipe-list a')?.focus();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === '/' && event.target !== query) {
+      event.preventDefault();
+      query.focus();
+      query.select();
+    }
+  });
+  document.addEventListener('click', event => {
+    const a = event.target.closest('a[href^="#"]');
+    if (!a || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button) return;
+    event.preventDefault();
+    const id = decodeURIComponent(a.hash.slice(1));
+    const state = {};
+    if (entries.has(id) && location.hash.startsWith('#search=')) {
+      state.fromSearch = 'search=' + query.value;
+      state.searchTop = scrollY;
+    }
+    if (a.dataset.question) state.question = Number(a.dataset.question);
+    if (a.classList.contains('guide-return')) state.top = history.state.searchTop;
+    if (a.hash !== location.hash) {
+      history.replaceState({...history.state, top:scrollY}, '');
+      history.pushState(state, '', a.hash);
+    }
+    showPage(true);
+  });
+  history.scrollRestoration = 'manual';
   window.addEventListener('hashchange', () => showPage(true));
   showPage();
 })();

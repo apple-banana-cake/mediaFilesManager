@@ -74,7 +74,8 @@ export async function captureAI({url,group,single,mode,output,call,evaluate,clic
     await until(()=>evaluate("location.hash==='#tag-review' && !document.querySelector('#tag-review-root').hidden"));
     await click('[data-org-row="1"]');
     await capture('.workspace','aiTagOrganize-2');
-    await evaluate("window.confirm=()=>true;document.querySelector('#org-exit').click()");
+    await click('#org-exit');
+    await click('#action-confirm[open] [value=accept]');
     await until(()=>evaluate("location.hash==='#manage'"));
     return;
   }
@@ -164,7 +165,7 @@ export async function captureAI({url,group,single,mode,output,call,evaluate,clic
   await click('.ai-picker .ai-model');
   await until(()=>evaluate("document.querySelector('[data-ai-effort]')?.disabled===false"));
   await click('[data-ai-effort] + .select-control .select-trigger');
-  await until(()=>evaluate("document.querySelectorAll('[role=listbox][aria-label=\"思考强度\"] [role=option]').length===4"));
+  await until(()=>evaluate("document.querySelectorAll('[role=listbox][aria-label=\"思考强度\"] [role=option]').length===5"));
   await click('[role=listbox][aria-label="思考强度"] [role=option]:last-child');
   await until(()=>evaluate("document.querySelector('[data-ai-effort]').value==='high'"));
   await capture('#editor-ai-tool','aiTagging-4');

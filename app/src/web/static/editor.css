@@ -1,4 +1,16 @@
 .editor-heading{display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:5;padding:12px 0;background:var(--bg)}
+/* Keep each action and its help in one outline, with separate hit targets. */
+.editor-heading>.feature-help{flex:none}
+.editor-heading>.feature-help>.button{border-radius:var(--radius) 0 0 var(--radius)}
+.editor-heading>.feature-help>.help-anchor{margin:0;align-self:stretch;align-items:stretch}
+.editor-heading>.feature-help .help-tip{
+  width:24px;height:auto;border:1px solid var(--line);border-left:0;
+  border-radius:0 var(--radius) var(--radius) 0;background:var(--surface);color:var(--muted)
+}
+.editor-heading>.feature-help .help-tip::before{
+  display:grid;place-items:center;width:11px;height:11px;border:1px solid currentColor;border-radius:50%;font-size:9px
+}
+.editor-heading>.feature-help .help-tip:is(:hover,:focus-visible){color:var(--accent);background:var(--accent-soft)}
 .editor-tag-name{user-select:text;-webkit-user-select:text;cursor:text}
 #editor-tag-status{display:block;min-height:1.5em;overflow-wrap:anywhere}
 .diagnostic-log{max-height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.6 Consolas,monospace;padding:12px;background:var(--hover);border-radius:4px;user-select:text}
@@ -213,7 +225,12 @@ body:is([data-page=edit],[data-page=batch-ai])>.workspace{margin-left:0}
 .import-conflict-choices{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:12px}
 .import-conflict-list label{display:flex;align-items:center;gap:6px;cursor:pointer}
 .batch-progress[aria-busy=true]{color:var(--accent);font-weight:700}
-.editor-heading:has([data-import-save-all]){flex-wrap:wrap}
+.editor-heading:has(>.feature-help,[data-import-save-all]){flex-wrap:wrap;justify-content:flex-end}
+.editor-heading:has(>.feature-help) h2{margin-inline-end:auto}
+.import-decisions{display:flex;gap:inherit;flex-wrap:wrap;justify-content:flex-end}
+@media(max-width:480px){
+  .import-decisions{display:grid;grid-template-columns:repeat(2,max-content)}
+}
 .import-batches .editor-item{cursor:pointer}
 @media(max-width:1150px){
   .media-editor-layout:has(>.import-batches){grid-template-columns:repeat(2,minmax(135px,.6fr)) minmax(225px,1.5fr)}

@@ -1,5 +1,6 @@
 import {stepArrow} from '/controls.js';
 import {createAnimation,playbackKind} from '/playback.js';
+import {recoverPlayback} from '/desktop-playback.js';
 
 // Paint existing thumbnails first. Only visible undersized or missing thumbnails
 // need an original decode, and the frontend never queues a whole page of them.
@@ -139,7 +140,7 @@ export function observeRoaming(grid, {api, findRow, prefs, title, icon, fail}) {
     try {
       await player.play();
     } catch (error) {
-      if (!player.isConnected || error.name==='AbortError') return;
+      if (!player.isConnected || error.name==='AbortError' || recoverPlayback(player,error)) return;
       if (error.name !== 'NotAllowedError'){fail(error);return;}
       const sound = document.createElement('button');
       sound.type = 'button';
@@ -147,14 +148,14 @@ export function observeRoaming(grid, {api, findRow, prefs, title, icon, fail}) {
       sound.textContent = session.prefs.roam_muted ? '播放预览' : '开启声音';
       sound.onclick = async () => {
         player.muted = session.prefs.roam_muted;
-        try { await player.play(); sound.remove(); } catch(error){fail(error);}
+        try { await player.play(); sound.remove(); } catch(error){if (!recoverPlayback(player,error)) fail(error);}
       };
       session.tools.append(sound);
       session.sound = sound;
       if (player.tagName === 'VIDEO' && !player.muted) {
         player.muted = true;
         await player.play().catch(retryError => {
-          if (player.isConnected && !['AbortError','NotAllowedError'].includes(retryError.name)) fail(retryError);
+          if (player.isConnected && !['AbortError','NotAllowedError'].includes(retryError.name) && !recoverPlayback(player,retryError)) fail(retryError);
         });
       }
     }

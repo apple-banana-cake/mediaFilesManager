@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/authors.css">
   <link rel="stylesheet" href="/roam-home.css">
   <script defer src="/shortcut-keys.js"></script>
+  <script defer src="/scrollbars.js"></script>
   <script defer src="/page-keys.js"></script>
   <script src="/app.js" type="module"></script>
   <link rel="stylesheet" href="/editor.css">
@@ -28,15 +29,41 @@
     <div class="sidebar-bottom"><div class="local-card" aria-label="本地媒体库"><span class="status-dot"></span><span><span class="local-card-name">本地媒体库</span><small id="storage-info">正在连接媒体库…</small><small id="disk-usage">正在统计磁盘占用…</small></span></div><button id="theme-toggle" class="nav-item"></button></div>
   </aside>
   <div class="workspace">
-    <header class="topbar"><span class="breadcrumb"><b id="crumb">媒体库</b></span><div class="top-actions"><button id="import-link" class="button" hidden></button><button id="review-link" class="button" hidden></button><span id="demo-badge" hidden>演示数据</span><a id="help" class="icon-button" href="/guide.html" target="_blank" rel="noopener" aria-label="使用帮助（在新标签页打开）" title="使用帮助（在新标签页打开）">?</a></div></header>
+    <header class="topbar">
+      <span class="breadcrumb"><b id="crumb">媒体库</b></span>
+      <div class="page-heading">
+        <h1 id="page-title">媒体库</h1>
+        <span id="result-count" role="status">正在载入…</span>
+      </div>
+      <div class="top-actions">
+        <button id="import-link" class="button" hidden></button>
+        <button id="review-link" class="button" hidden></button>
+        <span id="demo-badge" hidden>演示数据</span>
+        <a id="help" class="icon-button" href="/guide.html" target="_blank" rel="noopener" aria-label="使用帮助（在新标签页打开）" title="使用帮助（在新标签页打开）"></a>
+      </div>
+      <div class="heading-actions">
+        <button id="refresh" class="icon-button" title="刷新当前结果" aria-label="刷新当前结果"></button>
+        <button id="import" class="button primary" aria-label="导入媒体"><span>导入媒体</span></button>
+      </div>
+    </header>
     <main id="main" tabindex="-1">
-      <div class="page-heading"><div><h1 id="page-title">媒体库</h1></div><div class="heading-actions"><button id="refresh" class="button subtle" title="刷新当前结果">刷新</button><button id="import" class="button primary">＋ 导入媒体</button></div></div>
       <section id="library-view">
         <nav id="roam-grid-actions" hidden class="roam-controls" aria-label="漫游方式">
           <button type="button" class="button subtle" data-action="roam-overview" data-browse-only hidden>← 漫游总览</button>
           <button type="button" class="button" data-action="roam-read-current" data-browse-only hidden>一件件看</button>
         </nav>
-        <div class="search-row"><div class="search-box"><span id="search-icon"></span><input id="search" type="search" autocomplete="off" spellcheck="false" placeholder="搜索名称、简介、备注或来源" aria-label="搜索媒体名称、简介、备注或来源链接"><kbd>Ctrl F</kbd></div><button id="filters-toggle" class="button" aria-expanded="false" aria-controls="filters">筛选条件 <span id="filter-count"></span></button><button id="clear-filters" class="button subtle">重置</button></div>
+        <div class="search-row">
+          <div class="search-box"><span id="search-icon"></span><input id="search" type="search" autocomplete="off" spellcheck="false" placeholder="搜索名称、简介、备注或来源" aria-label="搜索媒体名称、简介、备注或来源链接"><kbd>Ctrl F</kbd></div>
+          <button id="filters-toggle" class="button" aria-expanded="false" aria-controls="filters" aria-label="筛选条件"><span>筛选</span><span id="filter-count"></span></button>
+          <button id="clear-filters" class="button subtle">重置</button>
+          <div class="view-options">
+            <select id="sort" aria-label="排序方式"><option value="newest">最近导入</option><option value="oldest">最早导入</option><option value="name">名称 A—Z</option><option value="size">文件从大到小</option></select>
+            <div class="view-switch">
+              <button id="grid-view" class="icon-button active" aria-label="网格视图" title="网格视图" aria-pressed="true"></button>
+              <button id="list-view" class="icon-button" aria-label="列表视图" title="列表视图" aria-pressed="false"></button>
+            </div>
+          </div>
+        </div>
         <section id="filters" class="filter-panel" hidden aria-label="更多筛选">
           <label>包含标签<select id="filter-tags" multiple aria-label="包含标签"></select></label><label>排除标签<select id="filter-exclude" multiple aria-label="排除标签"></select></label>
           <label>匹配方式<select id="filter-mode"><option value="all">包含全部标签</option><option value="any">包含任一标签</option></select></label>
@@ -44,8 +71,10 @@
           <label>最小宽度 (px)<input id="filter-width" type="number" min="0" placeholder="不限"></label><label>最小高度 (px)<input id="filter-height" type="number" min="0" placeholder="不限"></label><label>最小大小 (MB)<input id="filter-min-size" type="number" min="0" step="0.1" placeholder="不限"></label><label>最大大小 (MB)<input id="filter-max-size" type="number" min="0" step="0.1" placeholder="不限"></label><label>最短时长 (秒)<input id="filter-min-duration" type="number" min="0" placeholder="不限"></label><label>最长时长 (秒)<input id="filter-max-duration" type="number" min="0" placeholder="不限"></label>
         </section>
         <div id="author-profile" hidden></div>
-        <div class="library-toolbar"><div class="type-tabs" id="type-tabs" aria-label="媒体类型"></div><div class="view-options"><select id="sort" aria-label="排序方式"><option value="newest">最近导入</option><option value="oldest">最早导入</option><option value="name">名称 A—Z</option><option value="size">文件从大到小</option></select><div class="view-switch"><button id="grid-view" class="icon-button active" aria-label="网格视图" title="网格视图"></button><button id="list-view" class="icon-button" aria-label="列表视图" title="列表视图"></button></div></div></div>
-        <div class="result-bar"><span id="result-count" role="status">正在载入…</span><label class="select-all"><input id="select-all" type="checkbox">选择当前页</label></div>
+        <div class="library-toolbar">
+          <div class="type-tabs" id="type-tabs" aria-label="媒体类型"></div>
+          <label class="select-all"><input id="select-all" type="checkbox">选择当前页</label>
+        </div>
         <div id="media-grid" class="media-grid" aria-label="媒体作品"></div>
         <nav id="pagination" class="pagination" aria-label="媒体分页"></nav>
       </section>
@@ -56,7 +85,7 @@
     </main>
   </div>
   <div id="capture-banner" class="capture-banner" hidden role="status"></div>
-  <div id="selection-bar" class="selection-bar" hidden><span id="selection-count"></span><button id="batch-ai" class="button">AI 打标</button><button id="batch-edit" class="button primary">整理所选</button><button id="group-selected" class="button">新建组</button><button id="add-to-group" class="button">加入组</button><button id="favorite-selected" class="button">收藏</button><button id="remove-selected" class="button danger-text">移除</button><button id="clear-selection" class="icon-button" title="取消选择" aria-label="取消选择">×</button></div>
+  <div id="selection-bar" class="selection-bar" hidden><span id="selection-count"></span><button class="button" data-action="roam-selected">浏览所选</button><button id="batch-ai" class="button">AI 打标</button><button id="batch-edit" class="button primary">整理所选</button><button id="group-selected" class="button">新建组</button><button id="add-to-group" class="button">加入组</button><button id="favorite-selected" class="button">收藏</button><button id="remove-selected" class="button danger-text">移除</button><button id="clear-selection" class="icon-button" title="取消选择" aria-label="取消选择">×</button></div>
   <dialog id="roam-reader" aria-labelledby="roam-reader-title">
     <header class="roam-reader-header">
       <h2 class="roam-reader-title" id="roam-reader-title">一件件看</h2>

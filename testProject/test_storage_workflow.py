@@ -66,6 +66,170 @@ class StorageWorkflowTests(unittest.TestCase):
         result = self.service.post("/api/settings", {"media_storage_mode": mode})
         self.assertEqual(result["media_storage_mode"], mode)
 
+    def analysis(self, kind, **body):
+        tid = self.service.post("/api/storage/" + kind, body)["task_id"]
+        self.until(lambda: self.service.tasks[tid]["status"] not in ("queued", "running"))
+        task = self.service.get("/api/tasks", {"id": [tid]})["items"][0]
+        self.assertEqual(task["status"], "completed", task)
+        return tid, task["result"]
+
+    def test_smart_preview_pause_group_restore_and_export(self):
+        from PIL import Image
+        from src import exporter
+        original = paths.DATA_DIR / "example.png"
+        pixels = Image.linear_gradient("L").resize((600, 400)).convert("RGB")
+        pixels.save(original, compress_level=0)
+        mid = importer._import_one(self.db, original, "", "copy")["media_id"]
+        gid = self.db.create_group("Examples", [mid])
+        old = paths.from_rel(self.db.get_media(mid)["rel_path"])
+        self.start(lambda *_: "skipped", supported=False)
+        post = lambda **opts: self.service.post("/api/settings", opts)
+        for options in [dict(media_encoding="smart"), dict(media_encoding="compact", encoding_confirmed=True),
+                        dict(media_quality="small"), dict(storage_paused=1), dict(media_encoding="bad")]:
+            with self.assertRaises(ValueError):
+                post(**options)
+        _, result = self.analysis("estimate", media_encoding="smart", media_quality="balanced")
+        self.assertGreater(result["estimated_bytes"], 0)
+        self.assertEqual(settings.get("media_encoding"), "original")
+        self.assertEqual(old.read_bytes(), original.read_bytes())
+        post(storage_paused=True)
+        post(media_encoding="smart", encoding_confirmed=True)
+        self.until(lambda: self.status()["phase"] == "paused")
+        self.assertEqual(old.read_bytes(), original.read_bytes())
+        post(storage_paused=False)
+        self.until(lambda: self.status()["phase"] == "done" and self.status()["lossy_converted"] == 1)
+        row = self.db.get_media(mid)
+        self.assertEqual(row["original_name"], original.name)
+        self.assertEqual(row["group_id"], gid)
+        self.assertEqual(row["converted_ext"], ".webp")
+        self.assertFalse(old.exists())
+        stored = paths.from_rel(row["rel_path"])
+        self.assertEqual(stored.suffix, ".webp")
+        with Image.open(stored) as decoded:
+            self.assertEqual(decoded.tobytes(), pixels.tobytes())
+        self.assertEqual(self.service.storage.usage()["unknown"], 0)
+        self.close()
+        self.db.remove_from_group(gid, [mid])
+        stored = paths.from_rel(self.db.get_media(mid)["rel_path"])
+        self.assertEqual(stored.suffix, ".webp")
+        archive = paths.DATA_DIR / "example.zip"
+        exporter.export_media_zip(self.db, [], archive)
+        with zipfile.ZipFile(archive) as zf:
+            self.assertEqual(zf.read("image/example.webp"), stored.read_bytes())
+        for f in (original, stored):
+            self.assertEqual(importer._import_one(self.db, f, "", "copy")["media_id"], mid)
+        stored.unlink()
+        importer._import_one(self.db, original, "", "copy")
+        restored = paths.from_rel(self.db.get_media(mid)["rel_path"])
+        self.assertEqual(restored.suffix, ".png")
+        self.assertEqual(restored.read_bytes(), original.read_bytes())
+
+    def test_smart_conflict_keeps_both_files(self):
+        from PIL import Image
+        source = paths.MEDIA_DIR / "same-name.png"
+        Image.new("RGB", (300, 200), "cyan").save(source, compress_level=0)
+        previous = source.read_bytes()
+        occupied = source.with_suffix(".webp")
+        occupied.write_bytes(b"unregistered")
+        mid = self.db.insert_media(source.name, paths.to_rel(source), source.name, "image", len(previous))
+        self.start(lambda *_:"skipped", supported=False)
+        self.service.post("/api/settings", {"media_encoding":"smart", "encoding_confirmed":True})
+        self.until(lambda: self.status()["phase"] == "done")
+        self.assertEqual(source.read_bytes(), previous)
+        self.assertEqual(occupied.read_bytes(), b"unregistered")
+        self.assertIsNone(self.db.get_media(mid)["lossy_sha256"])
+        self.assertFalse(self.db.get_media(mid)["lossy_pending"])
+
+    def test_smart_pause_inflight_resume_once_and_checkpoint(self):
+        from PIL import Image
+        from src import smart_storage
+        source = paths.MEDIA_DIR / "interrupt.png"
+        Image.new("RGB", (300, 200), "cyan").save(source, compress_level=0)
+        original = source.read_bytes()
+        mid = self.db.insert_media(source.name, paths.to_rel(source), source.name, "image", len(original))
+        started, release = threading.Event(), threading.Event()
+        real_encode = smart_storage.encode
+        def block(*args):
+            if not started.is_set():
+                started.set()
+                release.wait(5)
+            return real_encode(*args)
+        self.start(lambda *_:"skipped", supported=False)
+        with patch.object(smart_storage, "encode", side_effect=block) as encode:
+            self.service.post("/api/settings", {"media_encoding":"smart", "encoding_confirmed":True})
+            try:
+                self.assertTrue(started.wait(3))
+                self.service.post("/api/settings", {"storage_paused":True})
+            finally:
+                release.set()
+            self.until(lambda: self.status()["phase"] == "paused")
+            self.assertEqual(source.read_bytes(), original)
+            self.service.post("/api/settings", {"storage_paused":False})
+            self.until(lambda: self.status()["lossy_converted"] == 1)
+            self.assertEqual(self.db.get_media(mid)["converted_ext"], ".webp")
+            self.service.storage.request(retry=True)
+            self.until(lambda: self.status()["phase"] == "done")
+            self.assertEqual(encode.call_count, 2)
+
+    def test_smart_recovery_after_install_or_rename_with_policy_off(self):
+        for moved in (False, True):
+            name = f"pending-{moved}.png"
+            source = paths.MEDIA_DIR / name
+            content = b"converted" * 10
+            mid = self.db.insert_media(name, paths.to_rel(source), name, "image", 8192)
+            self.assertTrue(self.db.prepare_lossy_replace(mid, paths.to_rel(source),
+                hashlib.sha256(b"old").hexdigest(), 8192, hashlib.sha256(content).hexdigest(), len(content), ".webp"))
+            (source.with_suffix(".webp") if moved else source).write_bytes(content)
+        self.start(lambda *_: "skipped", supported=False)
+        self.until(lambda: self.status()["lossy_converted"] == 2)
+        for row in self.db.list_media_raw():
+            self.assertFalse(row["lossy_pending"])
+            self.assertEqual(paths.from_rel(row["rel_path"]).read_bytes(), content)
+            self.assertTrue(row["rel_path"].endswith(".webp"))
+
+    def test_old_configuration_follows_new_suffix_without_reenabling(self):
+        from PIL import Image
+        from src import config_io
+        src = paths.DATA_DIR / "older.png"
+        Image.new("RGB", (320, 240), "red").save(src, compress_level=0)
+        mid = importer._import_one(self.db, src, "", "copy")["media_id"]
+        archive = paths.DATA_DIR / "before.zip"
+        config_io.export_config(self.db, archive)
+        self.start(lambda *_:"skipped", supported=False)
+        self.service.post("/api/settings", {"media_encoding":"smart", "encoding_confirmed":True})
+        self.until(lambda: self.status()["lossy_converted"] == 1)
+        self.close()
+        stored = self.db.get_media(mid)
+        self.assertTrue(stored["rel_path"].endswith(".webp"))
+        after = paths.DATA_DIR / "after.zip"
+        config_io.export_config(self.db, after)
+        import json
+        with zipfile.ZipFile(after) as packed:
+            self.assertEqual(json.loads(packed.read("settings.json"))["media_encoding"], "original")
+        config_io.import_config_replace(self.db, archive)
+        self.assertEqual(settings.get("media_encoding"), "original")
+        self.start(lambda *_:"skipped", supported=False)
+        self.until(lambda: self.status()["lossy_converted"] == 1)
+        row = self.db.get_media(mid)
+        self.assertEqual(row["rel_path"], stored["rel_path"])
+        self.assertEqual(row["lossy_sha256"], stored["lossy_sha256"])
+        self.assertFalse(row["missing"])
+
+    def test_pixel_review_cross_format_alpha_and_pagination(self):
+        from PIL import Image
+        for i in range(63):
+            image = Image.new("RGBA", (20, 20), (12, 23, 34, 88 if i != 62 else 89))
+            path = paths.MEDIA_DIR / (f"{i}.webp" if i % 2 else f"{i}.png")
+            image.save(path, lossless=True)
+            self.db.insert_media(path.name, paths.to_rel(path), path.name, "image", path.stat().st_size)
+        self.start(lambda *_: "skipped", supported=False)
+        tid, result = self.analysis("pixels")
+        self.assertEqual(result["pixel_count"], 1)
+        self.assertNotIn("pixel_pages", result)
+        pages = [self.service.get("/api/storage/pixels", {"id":[tid], "page":[str(i)]}) for i in range(2)]
+        self.assertEqual([len(page["items"]) for page in pages], [60, 2])
+        self.assertEqual(len(self.db.list_media_raw()), 63)
+
     def test_lossy_install_and_reimport_both_representations(self):
         from PIL import Image
         source = paths.DATA_DIR / "high-quality.jpg"
@@ -238,6 +402,51 @@ class StorageWorkflowTests(unittest.TestCase):
         self.mode("space")
         self.until(lambda: applied[-1] == "space" and self.status()["mode"] == "space")
         self.assertEqual(settings.load(force=True)["media_storage_mode"], "space")
+
+    def test_two_workers_never_process_the_same_page_together(self):
+        entered, release = threading.Event(), threading.Event()
+        applied = []
+        def apply(path, mode):
+            applied.append((path.name, mode))
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return "unchanged"
+
+        self.add("shared.bin")
+        peer_db = Database(self.db.path)
+        self.addCleanup(peer_db.close)
+        self.start(apply)
+        try:
+            self.assertTrue(entered.wait(5))
+            desktop = LibraryService(peer_db, runtime_mode="desktop")
+            self.addCleanup(desktop.close)
+            self.until(lambda: desktop.storage.snapshot()["supported"])
+            self.assertTrue(desktop.storage.page_lock.locked())
+        finally:
+            release.set()
+        self.until(lambda: desktop.storage.snapshot()["phase"] == "done" and self.status()["phase"] == "done")
+        self.assertEqual(applied, [("shared.bin", "balanced")])
+        self.assertEqual(desktop.storage.usage(), self.service.storage.usage())
+        self.mode("space")
+        self.until(lambda: self.status()["phase"] == "done")
+        desktop.get("/api/tasks", {})
+        self.until(lambda: desktop.storage.snapshot()["mode"] == "space" and desktop.storage.snapshot()["phase"] == "done")
+        self.assertEqual(applied, [("shared.bin", "balanced"), ("shared.bin", "space")])
+
+    def test_peer_accounting_refreshes_totals_without_retrying_failed_files(self):
+        applied = []
+        mid = self.add("failed.bin")
+        peer = Database(self.db.path)
+        self.addCleanup(peer.close)
+        self.start(lambda path, mode: applied.append(path.name) or "failed")
+        self.until(lambda: self.status()["phase"] == "done")
+        key = self.service.storage._usage_key
+        peer.mark_storage_checked(key, [(mid, "media/failed.bin")],
+                                  allocations={mid: (12345, "peer")}, retry_ids={mid})
+        self.service.get("/api/tasks", {})
+        self.until(lambda: self.service.storage.usage()["bytes"] == 12345)
+        self.assertEqual(applied, ["failed.bin"])
+        self.assertEqual(self.status()["failed"], 1)
 
     def test_unsupported_volume_leaves_file_available(self):
         self.add("ordinary.bin")

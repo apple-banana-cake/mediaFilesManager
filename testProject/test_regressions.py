@@ -27,6 +27,26 @@ class RegressionTests(unittest.TestCase):
     def media(self, name="fixture"):
         return self.db.insert_media(name, f"media/{name}", name, "other")
 
+    def test_scan_indexes_only_unclaimed_files_for_relocation(self):
+        import hashlib
+        media = self.root / "media"
+        media.mkdir()
+        with patch.multiple(paths, DATA_DIR=self.root, MEDIA_DIR=media):
+            for index in range(100):
+                path = media / f"registered-{index}.bin"
+                path.write_bytes(bytes([index]))
+                mid = self.db.insert_media(path.name, paths.to_rel(path), path.name, "other", 1,
+                                           sha256=hashlib.sha256(bytes([index])).hexdigest())
+            with patch.object(self.db, "_relocation_index", side_effect=AssertionError("unnecessary index")):
+                self.assertEqual(self.db.scan_media_files()["missing"], 0)
+            subdir = media / "nested"
+            subdir.mkdir()
+            path.rename(subdir / "moved.bin")
+            with patch.object(paths, "sha256_prefix", wraps=paths.sha256_prefix) as digest:
+                self.assertEqual(self.db.scan_media_files()["relocated"], 1)
+                self.assertEqual(digest.call_count, 1)
+            self.assertEqual(self.db.get_media(mid)["rel_path"], "media/nested/moved.bin")
+
     def test_media_zip_preserves_case_collisions_and_unions_selected_tags(self):
         from src.exporter import export_media_zip
 

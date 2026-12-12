@@ -3,7 +3,7 @@ import {reviewEntry, reviewChips, selectSuggestion, syncReviewSelection, discard
 
 const identity = row => row.file ?? row.id;
 const spelling = name => name.normalize('NFKC').trim().toLowerCase().replaceAll('ß','ss').replaceAll('ς','σ').replace(/[ _-]+/g, '_');
-const effortLabels = new Map(Object.entries({none:'无',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高','@on':'开启','@off':'关闭'}));
+const effortLabels = new Map(Object.entries({economy:'节省用量',none:'无',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高','@on':'开启','@off':'关闭'}));
 
 function tagIndex(tags) {
   const browseCategories=new Set(['所属作品','copyright','主题','情境']);
@@ -78,8 +78,9 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
   function selectModel(profile, model) {
     state.profile=profile;
     state.model=model;
-    state.effort=readPreference(preferenceKey(profile,model));
-    state.levels=state.effort ? [state.effort] : [];
+    const saved=readPreference(preferenceKey(profile,model));
+    state.effort=saved==='@default'?'':saved||'economy';
+    state.levels=state.effort && state.effort!=='economy' ? [state.effort] : [];
     state.discovered=false;
   }
   function rememberModel() {
@@ -105,12 +106,12 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
         selectModel(profile,result.model);
         rememberModel();
       }
-      session.levels=result.notice && session.effort ? [session.effort] : result.efforts;
+      session.levels=result.notice ? session.levels : result.efforts;
       session.discovered=!result.notice;
       if (result.notice) session.status=result.notice;
-      else if (session.effort && !session.levels.includes(session.effort)) {
+      else if (session.effort && session.effort!=='economy' && !session.levels.includes(session.effort)) {
         session.effort='';
-        writePreference(preferenceKey(profile,session.model),'');
+        writePreference(preferenceKey(profile,session.model),'@default');
         session.status='模型可用的思考档位已更新，当前使用服务默认。';
       }
     } catch(error) {
@@ -233,8 +234,8 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       '<div class="ai-provider"><strong>'+esc(p.name)+'</strong><button class="button" data-model-load="'+esc(p.id)+'" '+(running||state.requests.has(p.id)?'disabled':'')+'>刷新模型</button></div>'+
       state.choices.get(p.id).map(m=>'<button class="ai-model" '+(running?'disabled':'')+' data-profile="'+esc(p.id)+'" data-model="'+esc(m)+'" aria-pressed="'+(p.id===profile?.id && m===model)+'">'+providerIcon(p,esc)+'<span>'+esc(modelLabel(m,p.model_tests))+'</span></button>').join('')
     ).join('')+'</div></details>';
-    const effort=profile ? '<div class="ai-field"><label><span class="help-label">思考强度 '+hint('思考强度','aiTagging','控制模型花多少精力推理。较高档位可能更慢、耗用更多额度。「服务默认」由模型自行决定。')+'</span>'+
-      '<select data-ai-effort aria-label="思考强度" '+(running||picking||!state.levels.length?'disabled':'')+'><option value="">服务默认</option>'+
+    const effort=profile ? '<div class="ai-field"><label><span class="help-label">思考强度 '+hint('思考强度','aiTagging','「节省用量」优先关闭额外推理或选低档，无法确认支持时用服务默认。复杂画面可手动提高强度。')+'</span>'+
+      '<select data-ai-effort aria-label="思考强度" '+(running||picking?'disabled':'')+'><option value="economy">节省用量</option><option value="" '+(!state.effort?'selected':'')+'>服务默认</option>'+
       state.levels.map(level=>'<option value="'+esc(level)+'" '+(state.effort===level?'selected':'')+'>'+esc(effortLabels.get(level)||level)+'</option>').join('')+'</select></label>'+
       (picking?'<small>正在读取档位…</small>':!state.discovered?button('获取档位','efforts',running):!state.levels.length?'<small>此模型没有已知的可调档位</small>':'')+'</div>' : '';
     const focused=workbench?.current;
@@ -459,7 +460,7 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       api('/api/logs/event',{phase:'ai.review_failed',accepted}).catch(()=>{});
       if(accepted) throw new Error('已接受 '+accepted+' 项，其余建议仍待审核。'+error.message);
       throw error;
-    } finally {session.applying=false;if(state===session){if(accepted)refreshDraft();draw();}}
+    } finally {session.applying=false;if(state===session){if(accepted){refreshDraft();if(context().uid)changed();}draw();}}
   }
   host.addEventListener('keydown',e=>{
     if(!e.target.closest('.ai-review-chips') || e.isComposing || e.altKey || locked() || state.running || state.applying) return;
@@ -477,9 +478,9 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       if(state.running||state.applying||locked()){e.target.value=state.mode;return;}
       selectMode(e.target.value);draw();return;
     }
-    if(e.target.hasAttribute('data-ai-effort') && !state.running && (e.target.value==='' || state.levels.includes(e.target.value))){
+    if(e.target.hasAttribute('data-ai-effort') && !state.running && (['','economy'].includes(e.target.value) || state.levels.includes(e.target.value))){
       state.effort=e.target.value;
-      writePreference(preferenceKey(state.profile,state.model),state.effort);
+      writePreference(preferenceKey(state.profile,state.model),state.effort || '@default');
     }
     if(e.target.hasAttribute('data-ai-scope') && !state.running){
       state.scope=e.target.value;
@@ -548,7 +549,7 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       else if(op==='reject' && entry?.picked.size && !session.running && !session.applying){
         const n=entry.picked.size;
         for(const s of entry.picked) discardSuggestion(entry,s);
-        session.status='已拒绝 '+n+' 项建议。';draw();
+        session.status='已拒绝 '+n+' 项建议。';if(context().uid)changed();draw();
       } else if(op==='edit' && entry?.picked.size && !session.running && !session.applying){
         editSuggestions(entry,{esc,modal,closeModal,hint,tags:context().tags,categories:context().categories,onEdit:(picked,edits)=>{
           if(state!==session || session.review.results.get(entry.id)!==entry) throw new Error('待审核建议已更新，请重新选择。');
@@ -577,6 +578,25 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
     }
   });
   return {startSession, reset, draw, chooseMembers,
+    draftReviews(){
+      const data={mode:state.mode,visited:[...state.visited]};
+      for(const [mode, review] of Object.entries(state.reviews))
+        data[mode]=[...review.results.values()].filter(e=>e.suggestions.length)
+          .map(({id,label,model,suggestions})=>({id,label,model,suggestions}));
+      return data;
+    },
+    restoreReviews(data){
+      const files=new Set(context().rows.map(identity));
+      state.visited=new Set(data.visited.filter(id=>files.has(id)));
+      for(const [mode, review] of Object.entries(state.reviews)){
+        for(const {id,label,model,suggestions} of data[mode]){
+          if(!files.has(id))continue;
+          review.results.set(id,reviewEntry(id,label,model,suggestions));
+          review.shown??=id;
+        }
+      }
+      selectMode(data.mode);
+    },
     get configuration(){return state.profile && {profile:state.profile,model:state.model,effort:state.effort,mode:state.mode};},
     async runImport(configuration){
       const session=state;
@@ -605,6 +625,7 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       onPending?.(pendingCount());
     },
     get pendingCount(){return pendingCount();},
+    get running(){return state.running;},
     get applying(){return state.applying;}};
 }
 

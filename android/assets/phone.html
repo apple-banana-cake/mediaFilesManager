@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>我的手机 · 媒体管理器</title><link rel="stylesheet" href="/phone.css">
+<link rel="stylesheet" href="/scrollbars.css"><script defer src="/scrollbars.js"></script>
+<script defer src="/phone.js"></script></head>
+<body>
+<header><img src="/app-icon.svg" alt=""><b>媒体管理器</b><a href="/guide.html#phoneConnect">使用帮助</a></header>
+<main>
+<section class="hero">
+  <div class="eyebrow"><i id="light"></i><span id="status">正在检查连接</span></div>
+  <h1>电脑媒体库</h1><p id="addressLine">在电脑的「设置 → Android 手机」开启连接</p>
+  <div class="row"><button id="enter" class="primary">连接电脑</button><button id="change">配对设置</button></div>
+</section>
+<form id="pair" hidden>
+  <h2>连接同一局域网的电脑</h2>
+  <label>电脑地址<input required id="address" placeholder="192.168.1.20:8875" autocomplete="off" inputmode="url"></label>
+  <label>一次性配对码<input id="code" type="password" placeholder="首次连接时输入 20 位配对码" autocomplete="off" maxlength="32"></label>
+  <p>电脑端点「生成配对码」，在 3 分钟内输入。已配对时可以只更新地址。</p>
+  <div class="row"><button class="solid" type="submit">验证并连接</button><button id="forget" class="quiet" type="button">解除配对</button></div>
+</form>
+<div role="status" id="feedback"></div>
+<section id="inbox">
+  <div class="title"><h2>作品链接</h2><a href="/guide.html#phoneLinks">获取说明</a></div>
+  <p>分享或粘贴作品详情页链接。电脑 Chrome 将打开指定作品，获取原件后放进待导入列表。</p>
+  <input id="work" type="text" inputmode="url" aria-label="作品链接" placeholder="粘贴 HTTPS 作品链接" autocomplete="off" maxlength="8192">
+  <div class="row"><button id="fetchWork" class="solid">获取作品</button><button id="clearWork">清空</button></div>
+  <p id="linkResult" role="status"></p>
+</section>
+<section id="computer">
+  <div class="title"><h2>电脑待导入</h2><span id="remoteCount"></span></div>
+  <p id="remoteInfo">连接电脑后可在这里接手草稿。</p>
+  <div id="remoteDrafts"></div>
+</section>
+<section>
+  <div class="title"><h2>手机待导入</h2><span id="count"></span></div>
+  <p>点名称继续编辑，或传给电脑稍后导入。成功后只清理应用暂存，相册和文件原件会保留。</p>
+  <div class="row pick"><button id="album"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m4 18 5-4 3 2 4-5 5 6"/></svg>系统相册</button><button id="files"><svg viewBox="0 0 24 24"><path d="M3 7V5h7l2 3h9v11H3zM3 7v1h9"/></svg>本机文件</button></div>
+  <div id="drafts"></div>
+</section>
+<section>
+  <div class="title"><h2>离线媒体</h2><span id="space"></span></div>
+  <p id="syncState"></p>
+  <div class="row"><button id="configure">保存范围</button><button id="sync">更新副本</button><button class="quiet" id="clear">清空副本</button></div>
+  <form id="scope" hidden>
+    <p>可以同时选择多个范围，减少范围会在更新后移除不再匹配的应用副本。单件或组也可以从媒体详情添加。</p>
+    <label><input type="checkbox" id="all"> 全部媒体</label>
+    <label><input type="checkbox" id="favorites"> 我的收藏</label>
+    <div id="chosen"></div>
+    <div class="row"><select id="kind"><option value="tags">标签</option><option value="groups">分组</option><option value="items">单件</option></select><input type="search" id="keyword" placeholder="搜索名称"></div>
+    <div id="matches"></div>
+    <div class="row"><button class="solid">保存并更新</button><button id="cancel" type="button">取消</button></div>
+  </form>
+  <div id="grid"></div><div class="row" id="pager" hidden><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
+</section>
+</main>
+<dialog id="viewer"><button id="close">关闭</button><div></div><p></p></dialog>
+</body></html>

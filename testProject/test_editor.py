@@ -23,6 +23,182 @@ class EditorTests(unittest.TestCase):
     media=WebTests.media
     task=WebTests.task
 
+    def restart_service(self):
+        self.tearDown()
+        self.setUp()
+
+    def test_restart_keeps_local_and_capture_drafts_until_confirmed_or_discarded(self):
+        from src.web.server import LibraryService
+        local = self.upload_images(count=3)
+        capture = self.capture()
+        captured = self.post("/api/editor/upload", {"upload_id": capture})
+        items = self.post("/api/editor/upload", {"upload_id": local})["items"]
+        items[1].update(alias="保留的名称", tags=[{"name": "保留的标签"}])
+        body = dict(upload_id=local, items=items, group_mode="group", group_name="草稿组", position=1,
+                    reviews={"mode":"media", "media":[], "tags_only":[], "visited":[]})
+        self.post("/api/editor/draft", body)
+        removed = items.pop(0)
+        self.post("/api/editor/remove-item", dict(upload_id=local, file=removed["file"]))
+        roots = [u["root"] for u in self.service.uploads.values()]
+        self.assertEqual(self.request("/api/capture/status?closing=service")[1]["pending_count"], 2)
+        self.restart_service()
+        peer = LibraryService(self.db, runtime_mode="desktop")
+        try:
+            self.assertFalse(peer.uploads)
+        finally:
+            peer.close()
+        status = self.request("/api/capture/status")[1]
+        self.assertEqual({d["id"] for d in status["drafts"]}, {local, capture})
+        self.assertTrue(all(d["restored"] and not d["auto_open"] for d in status["drafts"]))
+        self.assertFalse(self.db.list_individual_media())
+        self.assertEqual(self.post("/api/editor/upload", {"upload_id": capture}), captured)
+        self.post("/api/upload/discard", {"upload_id": capture})
+        draft = self.post("/api/editor/upload", {"upload_id": local})
+        self.assertEqual([r["file"] for r in draft["items"]], [r["file"] for r in items])
+        self.assertEqual(draft["draft"]["group_name"], "草稿组")
+        self.assertEqual(draft["draft"]["items"][-2]["alias"], "保留的名称")
+        result = self.task(self.post("/api/editor/save", body)["task_id"])
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(self.db.get_media(result["result"]["imported"][0])["alias"], "保留的名称")
+        self.restart_service()
+        self.assertFalse(self.service.uploads)
+        self.assertFalse(any(root.exists() for root in roots))
+
+    def test_restart_during_receive_excludes_unfinished_files_and_unsafe_manifests(self):
+        uid = self.upload_images(count=1)
+        with self.assertRaisesRegex(ValueError, "上传中断"):
+            self.service.upload_file(uid, "partial.png", io.BytesIO(b"x"), 3)
+        broken = self.upload_images(count=1)
+        self.service.editor_upload(broken)
+        folder = self.service.uploads[broken]["root"].parent
+        (folder / "members.json").write_text(json.dumps(dict(files=[["../staging", "a"*64, True, False]])))
+        self.restart_service()
+        self.assertEqual(list(self.service.uploads), [uid])
+        result = self.post("/api/editor/upload", dict(upload_id=uid))
+        self.assertTrue(result["incomplete"])
+        self.assertEqual([i["file"] for i in result["items"]], ["local-0.png"])
+        self.assertTrue((folder / "staging").exists())
+        self.post("/api/upload/discard", dict(upload_id=uid))
+
+    def test_restart_during_import_resumes_only_unfinished_files(self):
+        from threading import Event
+        from src import importer
+        uid = self.upload_images(count=3)
+        items = self.service.editor_upload(uid)["items"]
+        items[0]["alias"] = "第一件的名称"
+        body = dict(upload_id=uid, items=items, group_mode="group", group_name="中断后继续")
+        inserted = Event()
+        original = importer._import_one
+        def wait_for_close(*args):
+            result = original(*args)
+            inserted.set()
+            self.service.stop_trash_checks.wait(5)
+            return result
+        with patch.object(importer, "_import_one", side_effect=wait_for_close):
+            self.post("/api/editor/save", body)
+            self.assertTrue(inserted.wait(3))
+            self.restart_service()
+        mid = self.db.list_individual_media()[0]["id"]
+        self.assertEqual(len(self.db.list_individual_media()), 1)
+        recovered = self.post("/api/editor/upload", dict(upload_id=uid))
+        self.assertEqual(recovered["draft"]["items"], items)
+        with patch.object(importer, "_import_one", wraps=original) as retry:
+            finished = self.task(self.post("/api/editor/save", body)["task_id"])
+            self.assertEqual(finished["status"], "completed", finished)
+            self.assertEqual(retry.call_count, 2)
+        self.assertEqual(finished["result"]["imported"][0], mid)
+        self.assertEqual(len(self.db.list_import_batches()), 1)
+        self.assertEqual(self.db.get_media(mid)["alias"], "第一件的名称")
+        self.assertEqual(self.db.get_group_media_ids(self.db.get_media(mid)["group_id"]), finished["result"]["imported"])
+        self.restart_service()
+        self.assertFalse(self.service.uploads)
+
+    def test_restart_recovers_commit_before_progress_and_protects_later_edits(self):
+        from src import importer
+        for variant in (0, 1):
+            uid = self.upload_images(variant, count=1)
+            items = self.service.editor_upload(uid)["items"]
+            items[0]["alias"] = "草稿名称"
+            body = dict(upload_id=uid, items=items)
+            original = importer.import_files
+            def interrupted(*args, **kwargs):
+                result = original(*args, **kwargs)
+                self.mid = result["imported"][0]
+                raise RuntimeError("simulate process interruption")
+            with patch.object(importer, "import_files", side_effect=interrupted):
+                failed = self.task(self.post("/api/editor/save", body)["task_id"])
+                self.assertEqual(failed["status"], "failed", failed)
+            if variant:
+                self.db.set_alias(self.mid, "库内新名称")
+            self.restart_service()
+            result = self.task(self.post("/api/editor/save", body)["task_id"])
+            if variant:
+                self.assertEqual(result["status"], "failed", result)
+                self.assertEqual(self.db.get_media(self.mid)["alias"], "库内新名称")
+                self.post("/api/upload/discard", {"upload_id": uid})
+            else:
+                self.assertEqual(result["status"], "completed", result)
+                self.assertEqual(result["result"]["imported"], [self.mid])
+                self.assertEqual(self.db.get_media(self.mid)["alias"], "草稿名称")
+
+    def test_restart_after_process_exits_during_second_copy(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        uid = self.upload_images(count=2)
+        items = self.service.editor_upload(uid)["items"]
+        items[0]["alias"] = "已接收的草稿"
+        # Other synthetic databases share this suite's temporary media tree.
+        # A unique destination forces a copy even if the image bytes match.
+        self.post("/api/editor/draft", dict(upload_id=uid, items=items, subdir=uid))
+        database = self.db.path
+        # Both the killed worker's own TemporaryDirectory and its library live
+        # inside the parent's test_support sandbox, so the parent cleans both.
+        worker = """
+import test_support
+import os, sys, time
+from pathlib import Path
+from src import paths, importer
+from src.db import Database
+from src.web.server import LibraryService
+paths.DB_PATH = Path(sys.argv[1])
+paths.DATA_DIR = paths.DB_PATH.parent
+paths.MEDIA_DIR = paths.DATA_DIR / 'media'
+paths.THUMBS_DIR = paths.DATA_DIR / 'thumbs'
+paths.SETTINGS_PATH = paths.DATA_DIR / 'settings.json'
+service = LibraryService(Database(paths.DB_PATH))
+uid = sys.argv[2]
+copy_file = importer.shutil.copy2
+def interrupt_second(source, dest, *args, **kwargs):
+    if Path(source).name == 'local-1.png':
+        Path(dest).write_bytes(b'incomplete')
+        os._exit(39)
+    return copy_file(source, dest, *args, **kwargs)
+importer.shutil.copy2 = interrupt_second
+service.editor_save(dict(upload_id=uid, **service.uploads[uid]['draft']))
+time.sleep(8)
+os._exit(40)
+"""
+        self.tearDown()
+        try:
+            tmp = str(paths.DATA_DIR)
+            result = subprocess.run([sys.executable, "-c", worker, str(database), uid],
+                                    cwd=Path(__file__).parent, timeout=15,
+                                    env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp))
+        finally:
+            self.setUp()
+        self.assertEqual(result.returncode, 39)
+        first, = self.db.list_individual_media()
+        stage = self.service.uploads[uid]["root"].parent
+        self.assertEqual((stage / "copy.tmp").read_bytes(), b"incomplete")
+        saved = self.post("/api/editor/upload", dict(upload_id=uid))["draft"]
+        result = self.task(self.post("/api/editor/save", dict(upload_id=uid, **saved))["task_id"])
+        self.assertEqual(result["status"], "completed", result)
+        self.assertEqual(len(self.db.list_individual_media()), 2)
+        self.assertEqual(self.db.get_media(first["id"])["alias"], "已接收的草稿")
+        self.assertEqual(len(self.db.list_import_batches()), 1)
+        self.assertFalse(stage.exists())
+
     def test_ai_review_write_exclusion_and_expiry(self):
         from threading import Event
         from src.web.server import page_id
@@ -84,12 +260,53 @@ class EditorTests(unittest.TestCase):
         self.assertIsNone(model.call_args.args[2])
         data=json.loads(model.call_args.args[1].split("Input data:\n")[1])
         self.assertEqual(len(data["tags"]),count)
-        self.assertTrue({f"分类{i}" for i in range(270)}<=set(data["categories"]))
-        self.assertEqual(set(next(t for t in data["tags"] if t["id"]==target)["aliases"]),set(variants))
+        categories=json.loads(model.call_args.kwargs["prefix"].split("库内分类：\n")[1])
+        self.assertTrue({f"分类{i}" for i in range(270)}<=set(categories))
+        self.assertEqual(set(next(t for t in data["tags"] if t[0]==target)[3]),set(variants))
         self.assertEqual(result["suggestions"],[*moves,merge])
         self.post("/api/tags/apply-review",dict(suggestions=result["suggestions"],expected=result["expected"]))
         self.assertIsNone(self.db.get_tag(source))
         self.assertTrue(all(self.db.tag_editor_state(p["id"])["category_name"]=="分类269" for p in moves))
+
+    def test_ai_organization_reuse_tracks_snapshot_model_and_force(self):
+        route="/api/ai/organize-tags"
+        tid=self.db.get_or_create_tag("海鸥")
+        other=self.db.get_or_create_tag("燕子")
+        pid=self.service.ai_connections.change(dict(base="https://example.test/v1",model="text"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=pid),True)
+        body=dict(profile_id=pid,ids=[tid,other],reuse="auto",effort="economy")
+        reply=json.dumps({"suggestions":[["move",[tid,other],"鸟类","鸟名"]]})
+        with patch("src.web.ai_api.generate",return_value=reply) as model:
+            initial=self.post(route,body)
+            self.assertEqual(len(initial["suggestions"]),2)
+            self.assertEqual(self.post(route,dict(body,ids=[other,tid])),initial)
+            model.assert_called_once()
+            self.post(route,dict(body,reuse="refresh"))
+            self.post(route,dict(body,model="other"))
+            self.assertEqual(model.call_count,3)
+            narrowed=self.post(route,dict(body,ids=[tid],reference_ids=[other]))
+            self.assertEqual([s["id"] for s in narrowed["suggestions"]],[tid])
+            self.db.save_web_tag("海鸥",tid,aliases=["seagull"])
+            changed=self.post(route,body)
+            self.assertNotEqual(changed["expected"],initial["expected"])
+            self.assertEqual(model.call_count,5)
+            self.assertEqual(self.post(route,body),changed)
+            self.assertEqual(model.call_count,5)
+
+    def test_ai_economy_uses_known_controls_without_extra_lookup(self):
+        pid=self.service.ai_connections.change(dict(base="https://example.test/v1",model="text"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=pid),True)
+        body=dict(profile_id=pid,mode="tags_only",media_id=self.media(),current=["海鸥"],reuse="auto")
+        catalog={"data":[dict(id="text",supported_reasoning_efforts=["high","low"])]}
+        with patch("src.web.ai_api.request",return_value=catalog) as discover, patch("src.web.ai_api.suggest",return_value=[]) as predict:
+            self.post("/api/ai/models",dict(id=pid,usage_model="text"))
+            self.post("/api/ai/tag",dict(body,effort="economy"))
+            self.assertEqual(predict.call_args.args[0]["effort"],"low")
+            self.assertTrue(self.post("/api/ai/tag",dict(body,effort="low"))["reused"])
+            self.assertFalse(self.post("/api/ai/tag",body)["reused"])
+            self.assertNotIn("effort",predict.call_args.args[0])
+            self.assertEqual(predict.call_count,2)
+            discover.assert_called_once()
 
     def test_ai_test_and_save_discover_the_model_without_input(self):
         draft = dict(base="https://example.test/v1",test_id="auto-model-test")
@@ -181,7 +398,7 @@ class EditorTests(unittest.TestCase):
             self.assertEqual([part["type"] for part in messages[-1]["content"]],["input_text"])
             data = json.loads(messages[-1]["content"][0]["text"].split("Input data:\n")[1])
             self.assertEqual(data,{"title":body["title"],"description":body["description"],
-                                   "current":[[name,body["current_categories"][name]] for name in sorted(body["current"])]})
+                                   "current":[[1,"海鸥","植物"],[2,"燕子"],[3,"薄荷","植物"]]})
             wire = json.dumps(messages,ensure_ascii=False)
             for private in ("private-candidate",filename):
                 self.assertNotIn(private,wire)
@@ -902,8 +1119,10 @@ class EditorTests(unittest.TestCase):
         self.assertIn('media-manager-chrome.zip', headers['Content-Disposition'])
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             manifest = json.loads(archive.read('manifest.json'))
+            self.assertNotIn('default_popup', manifest['action'])
+            self.assertIn('contextMenus', manifest['permissions'])
             required = {manifest['background']['service_worker'], manifest['options_page'],
-                        manifest['action']['default_popup'], 'pixiv.js', 'x.js', 'tenor.js',
+                        'work.html', 'pixiv.js', 'x.js', 'tenor.js',
                         'tiktok.js', 'bilibili.js', 'rule34.js', 'danbooru.js', 'work.js', 'work.css'}
             for script in manifest['content_scripts']:
                 required.update(script['js'])

@@ -37,31 +37,36 @@ class AITagCache:
             conn.execute("CREATE TABLE IF NOT EXISTS result (digest TEXT PRIMARY KEY, payload BLOB NOT NULL, used INTEGER NOT NULL)")
             yield conn
 
-    def get(self, key):
+    def get(self, key, validate=None):
         try:
             if self.path.is_file():
                 with self.connection() as conn:
-                    row = conn.execute("SELECT payload FROM result WHERE digest=? AND length(payload)<=?", (key,self.max_bytes)).fetchone()
+                    row = conn.execute("SELECT payload FROM result WHERE digest=? AND length(payload)<=?", (key, self.max_bytes)).fetchone()
                     if row:
                         value = json.loads(row[0])
-                        if isinstance(value,list) and all(isinstance(v,dict) and all(isinstance(v.get(k),str)
-                                for k in ("name","category","reason","target"))
-                                and v.get("action") in ("add","move","remove","alias") for v in value):
-                            conn.execute("UPDATE result SET used=? WHERE digest=?", (time.time_ns(),key))
+                        if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+                            return None
+                        if validate is not None:
+                            valid = validate(value)
+                        else:
+                            valid = all(all(isinstance(v.get(k), str) for k in ("name", "category", "reason", "target"))
+                                        and v.get("action") in ("add", "move", "remove", "alias") for v in value)
+                        if valid:
+                            conn.execute("UPDATE result SET used=? WHERE digest=?", (time.time_ns(), key))
                             return value
         except (OSError, sqlite3.Error, TypeError, ValueError, RecursionError):
             pass  # The derived cache is optional; the library remains usable.
         return None
 
     def put(self, key, result):
-        payload = json.dumps(result,ensure_ascii=False,separators=(",",":")).encode()
+        payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
         try:
             with self.connection() as conn:
                 if len(payload) > self.max_bytes:
                     conn.execute("DELETE FROM result WHERE digest=?", (key,))
                     return
-                conn.execute("INSERT OR REPLACE INTO result VALUES(?,?,?)",(key,payload,time.time_ns()))
-                count,size = conn.execute("SELECT count(*),sum(length(payload)) FROM result").fetchone()
+                conn.execute("INSERT OR REPLACE INTO result VALUES(?,?,?)", (key, payload, time.time_ns()))
+                count, size = conn.execute("SELECT count(*),sum(length(payload)) FROM result").fetchone()
                 if count > self.max_entries or size > self.max_bytes:
                     evicted = []
                     for old, length in conn.execute("SELECT digest,length(payload) FROM result ORDER BY used,rowid"):
@@ -111,6 +116,10 @@ CREATE TABLE IF NOT EXISTS storage_check (
     allocated_bytes INTEGER,
     file_identity TEXT
 );
+CREATE TABLE IF NOT EXISTS library_revision (
+    id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO library_revision VALUES (1, 0);
 CREATE TABLE IF NOT EXISTS group_folder (
     group_id INTEGER PRIMARY KEY, label TEXT NOT NULL, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
     nested INTEGER NOT NULL DEFAULT 1
@@ -247,6 +256,9 @@ CREATE INDEX IF NOT EXISTS idx_media_lossy_sha ON media(lossy_sha256) WHERE loss
 CREATE INDEX IF NOT EXISTS idx_media_type     ON media(media_type);
 CREATE INDEX IF NOT EXISTS idx_media_imported ON media(imported_at DESC);
 CREATE INDEX IF NOT EXISTS idx_media_group_id ON media(group_id);
+CREATE INDEX IF NOT EXISTS idx_media_library_order ON media(group_id, imported_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_media_hidden_cover ON media(cover_media_id)
+    WHERE cover_hidden = 1 AND cover_media_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_media_disk_path ON media(rel_path COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_media_home_path ON media(ungrouped_path) WHERE ungrouped_path IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_media_layout_source ON media(layout_source_path) WHERE layout_source_path IS NOT NULL;
@@ -254,7 +266,22 @@ CREATE INDEX IF NOT EXISTS idx_media_cover    ON media(cover_media_id);
 CREATE INDEX IF NOT EXISTS idx_media_tag_tag  ON media_tag(tag_id);
 CREATE INDEX IF NOT EXISTS idx_media_group_group ON media_group(group_id);
 CREATE INDEX IF NOT EXISTS idx_media_author_author ON media_author(author_id);
+CREATE INDEX IF NOT EXISTS idx_author_directory ON author(name COLLATE NOCASE);
 """
+
+# PRAGMA data_version alone also changes on every page of disk accounting.
+# Track visible changes in the same transaction, including edits from a peer
+# between two storage batches. Rollbacks also roll back this counter.
+_VISIBLE_TABLES = (
+    "media", "media_group", "group_folder", "media_tag", "media_author", "media_link",
+    "author", "author_alias", "author_link", "author_avatar", "author_platform", "platform",
+    "tag", "category", "tag_alias", "record_archive", "smart_collection", "import_batch",
+)
+REVISION_TRIGGERS = "".join(
+    f"CREATE TRIGGER IF NOT EXISTS revision_{table}_{action} AFTER {action} ON {table} "
+    "BEGIN UPDATE library_revision SET revision=revision+1 WHERE id=1; END;\n"
+    for table in _VISIBLE_TABLES for action in ("INSERT", "UPDATE", "DELETE")
+)
 
 
 def _link_host(url):
@@ -311,7 +338,7 @@ def _search_excerpt(value, needle):
 
 
 class Database:
-    def __init__(self, db_path=None):
+    def __init__(self, db_path=None, *, recovery_guard=None):
         self.path = Path(db_path) if db_path else paths.DB_PATH
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.integrity_ok = True
@@ -321,13 +348,37 @@ class Database:
         self._connect()
         if not self._check_integrity():
             self.integrity_ok = False
-            self._backup_and_recreate()
+            if recovery_guard is not None and not recovery_guard.acquire(blocking=False):
+                self.conn.close()
+                raise RuntimeError("共用数据库需要恢复，请先退出另一端")
+            try:
+                self._backup_and_recreate()
+            finally:
+                if recovery_guard is not None:
+                    recovery_guard.release()
         with self._lock:
-            self.conn.executescript(SCHEMA)
-            self._migrate()
-            self._migrate_author_profiles()
-            self.conn.executescript(INDEXES)
-            self.conn.commit()
+            self._initialize_schema()
+
+    def _initialize_schema(self):
+        # Batch DDL without changing migration order. Reserve the writer before
+        # reading the schema so a peer's storage commit can finish first. SQLite
+        # cannot wait to upgrade a stale WAL read transaction to a writer.
+        with self.conn:
+            self.conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        self._migrate()
+        self._migrate_author_profiles()
+        with self.conn:
+            self.conn.executescript("BEGIN IMMEDIATE;\n" + INDEXES + REVISION_TRIGGERS)
+
+    def data_version(self):
+        with self._lock:
+            return self.conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def change_versions(self):
+        with self._lock:
+            return tuple(self.conn.execute(
+                "SELECT data_version, revision FROM library_revision, pragma_data_version WHERE id=1"
+            ).fetchone())
 
     def _migrate(self):
         if "nested" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(group_folder)")}:
@@ -350,6 +401,7 @@ class Database:
                                   ("layout_source_path", "TEXT"),
                                   ("lossy_sha256", "TEXT"), ("lossy_size", "INTEGER"),
                                   ("lossy_pending", "INTEGER NOT NULL DEFAULT 0"),
+                                  ("converted_ext", "TEXT"),
                                   ("description", "TEXT NOT NULL DEFAULT ''"), ("published_at", "TEXT"),
                                   ("source_context", "TEXT NOT NULL DEFAULT '{}'")):
             if name not in columns:
@@ -454,7 +506,8 @@ class Database:
                 key = row["name"].strip().casefold()
                 if key not in canonical:
                     canonical[key] = row["id"]
-                    self.conn.execute("UPDATE author SET name_key = ? WHERE id = ?", (key, row["id"]))
+                    if row["name_key"] != key:
+                        self.conn.execute("UPDATE author SET name_key = ? WHERE id = ?", (key, row["id"]))
                     continue
                 target = canonical[key]
                 self.conn.execute(
@@ -490,8 +543,11 @@ class Database:
         try:
             row = self.conn.execute("PRAGMA integrity_check").fetchone()
             return bool(row) and row[0] == "ok"
-        except sqlite3.DatabaseError:
-            return False
+        except sqlite3.DatabaseError as exc:
+            # Transient locks and I/O errors are not evidence of a corrupt database.
+            if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                return False
+            raise
 
     def _backup_and_recreate(self):
         stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
@@ -527,11 +583,7 @@ class Database:
             self.integrity_ok = self._check_integrity()
             if not self.integrity_ok:
                 self._backup_and_recreate()
-            self.conn.executescript(SCHEMA)
-            self._migrate()
-            self._migrate_author_profiles()
-            self.conn.executescript(INDEXES)
-            self.conn.commit()
+            self._initialize_schema()
             # Configuration backups carry metadata but not the files it describes.
             self.conn.execute("UPDATE media SET lossy_pending=1 WHERE lossy_sha256 IS NOT NULL")
             self.conn.execute("UPDATE media SET webp_static_stamp=NULL WHERE webp_static_stamp IS NOT NULL")
@@ -606,9 +658,10 @@ class Database:
                                   "sha256 = COALESCE(sha256, ?), published_at=COALESCE(published_at,?) WHERE id = ?",
                                   (int(bool(data.get("favorite"))), data.get("notes") or "", data.get("sha256"), normalize_published_at(data.get("published_at")), existing["id"]))
                 if data.get("lossy_sha256") and data.get("sha256"):
-                    self.conn.execute("""UPDATE media SET lossy_sha256=?, lossy_size=?, lossy_pending=1
+                    self.conn.execute("""UPDATE media SET lossy_sha256=?, lossy_size=?, lossy_pending=1, converted_ext=?
                                       WHERE id=? AND sha256=? AND lossy_sha256 IS NULL""",
-                                      (data["lossy_sha256"], data.get("lossy_size"), existing["id"], data["sha256"]))
+                                      (data["lossy_sha256"], data.get("lossy_size"), data.get("converted_ext"),
+                                       existing["id"], data["sha256"]))
             return existing["id"], False
         with self._lock:
             cur = self.conn.execute(
@@ -616,8 +669,8 @@ class Database:
                    (file_name, rel_path, original_name, alias, media_type,
                     file_size, width, height, duration, phash, imported_at,
                     missing, favorite, notes, sha256, import_batch_id, published_at,
-                    lossy_sha256, lossy_size, lossy_pending, ungrouped_path, layout_source_path)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    lossy_sha256, lossy_size, lossy_pending, ungrouped_path, layout_source_path, converted_ext)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (data["file_name"], data["rel_path"], data["original_name"],
                  data.get("alias"), data["media_type"], data.get("file_size"),
                  data.get("width"), data.get("height"), data.get("duration"),
@@ -625,7 +678,7 @@ class Database:
                  1 if data.get("missing") else 0, int(bool(data.get("favorite"))),
                  data.get("notes") or "", data.get("sha256"), data.get("import_batch_id"), normalize_published_at(data.get("published_at")),
                  data.get("lossy_sha256"), data.get("lossy_size"), int(bool(data.get("lossy_sha256"))),
-                 data.get('ungrouped_path'), data.get('layout_source_path')),
+                 data.get('ungrouped_path'), data.get('layout_source_path'), data.get('converted_ext')),
             )
             self.conn.commit()
             return cur.lastrowid, True
@@ -767,21 +820,21 @@ class Database:
                 "SELECT * FROM media WHERE rel_path = ?", (rel_path,)
             ).fetchone()
 
-    def storage_candidates(self, policy_key: str, after_id: int, limit: int = 64, *, encoding=False):
+    def storage_candidates(self, policy_key: str, after_id: int, limit: int = 64, *, encoding=False, pending_only=False):
         """Page through actual media by ID. Never stat a file while holding the DB lock."""
         fields = "m.id, m.rel_path"
         if encoding:
-            fields += ", m.media_type, m.sha256, m.file_size, m.lossy_sha256, m.lossy_size, m.lossy_pending"
+            fields += ", m.media_type, m.sha256, m.file_size, m.lossy_sha256, m.lossy_size, m.lossy_pending, m.converted_ext"
         with self._lock:
             return self.conn.execute(
                 f"""SELECT {fields} FROM media AS m
                    WHERE m.id > ? AND m.missing = 0 AND m.media_type <> 'group'
-                     AND (m.lossy_pending=1 OR NOT EXISTS (
+                     AND (m.lossy_pending=1 OR (?=0 AND NOT EXISTS (
                          SELECT 1 FROM storage_check AS s
                          WHERE s.media_id = m.id AND s.rel_path = m.rel_path AND s.policy_key = ?
-                     ))
+                     )))
                    ORDER BY m.id LIMIT ?""",
-                (after_id, policy_key, min(256, max(0, int(limit)))),
+                (after_id, int(pending_only), policy_key, min(256, max(0, int(limit)))),
             ).fetchall()
 
     def mark_storage_checked(self, policy_key: str, rows, *, allocations=None, retry_ids=()):
@@ -819,30 +872,54 @@ class Database:
         with self._lock, self.conn:
             self.conn.execute("DELETE FROM storage_check")
 
-    def prepare_lossy_replace(self, media_id, rel, original_hash, original_size, encoded_hash, encoded_size):
+    def prepare_lossy_replace(self, media_id, rel, original_hash, original_size, encoded_hash, encoded_size,
+                              pending_ext=None):
         """Durable intent before atomic replacement. A crash can leave either complete file."""
         with self._lock, self.conn:
             changed = self.conn.execute("""UPDATE media SET sha256=?, file_size=COALESCE(file_size,?),
-                lossy_sha256=?, lossy_size=?, lossy_pending=1
+                lossy_sha256=?, lossy_size=?, lossy_pending=1, converted_ext=?
                 WHERE id=? AND rel_path=? AND missing=0 AND lossy_sha256 IS NULL
-                  AND media_type IN ('image','video')
+                  AND (media_type IN ('image','video') OR (media_type='animation' AND ?='.webp'))
                   AND (sha256 IS NULL OR sha256=?) AND (file_size IS NULL OR file_size=?)""",
-                (original_hash, original_size, encoded_hash, encoded_size, media_id, rel,
-                 original_hash, original_size))
+                (original_hash, original_size, encoded_hash, encoded_size, pending_ext, media_id, rel,
+                 pending_ext, original_hash, original_size))
             return changed.rowcount == 1
 
-    def finish_lossy_replace(self, media_id, encoded_hash, installed):
+    def finish_lossy_replace(self, media_id, encoded_hash, installed, new_rel=None):
         with self._lock, self.conn:
+            if new_rel:
+                row = self.conn.execute("SELECT ungrouped_path FROM media WHERE id=? AND lossy_sha256=?",
+                                        (media_id, encoded_hash)).fetchone()
+                if not row:
+                    raise ValueError("媒体记录已变化")
+                home = row[0] and Path(row[0]).with_suffix(Path(new_rel).suffix).as_posix()
+                self.conn.execute("""UPDATE media SET layout_source_path=COALESCE(layout_source_path,rel_path),
+                                     rel_path=?,file_name=?,ungrouped_path=?,missing=0 WHERE id=?""",
+                                  (new_rel, Path(new_rel).name, home, media_id))
             self.conn.execute("""UPDATE media SET lossy_pending=0,
+                converted_ext=CASE WHEN ? THEN converted_ext END,
                 lossy_sha256=CASE WHEN ? THEN lossy_sha256 END,
                 lossy_size=CASE WHEN ? THEN lossy_size END
-                WHERE id=? AND lossy_sha256=?""", (installed, installed, media_id, encoded_hash))
+                WHERE id=? AND lossy_sha256=?""", (installed, installed, installed, media_id, encoded_hash))
 
     def lossy_totals(self):
         with self._lock:
             return dict(self.conn.execute("""SELECT COUNT(*) AS lossy_converted,
                 COALESCE(SUM(file_size-lossy_size),0) AS lossy_saved_bytes FROM media
                 WHERE lossy_sha256 IS NOT NULL AND lossy_pending=0 AND missing=0""").fetchone())
+
+    def converted_media(self):
+        """Page through completed encodings without holding the database lock during file checks."""
+        after = 0
+        while True:
+            with self._lock:
+                rows = self.conn.execute("""SELECT id,sha256,file_size,lossy_sha256,lossy_size,converted_ext,rel_path
+                    FROM media WHERE id>? AND lossy_sha256 IS NOT NULL AND lossy_pending=0 AND missing=0
+                    ORDER BY id LIMIT 128""", (after,)).fetchall()
+            if not rows:
+                return
+            yield from rows
+            after = rows[-1]["id"]
 
     def set_missing(self, media_ids, missing=True):
         if not media_ids:
@@ -1017,27 +1094,41 @@ class Database:
         return {r["id"] for r in rows}
 
     def _disk_files(self, cancel_event=None, progress_cb=None):
-        """返回 {相对路径: Path} 与按文件名/大小建立的索引。"""
+        """Enumerate once, using directory entry metadata without stat'ing each path."""
         disk = {}
-        if paths.MEDIA_DIR.exists():
-            for index, p in enumerate(paths.MEDIA_DIR.rglob("*")):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise InterruptedError("已取消扫描")
-                if progress_cb and index % 100 == 0:
-                    progress_cb(index, 0, "正在扫描文件目录")
-                if p.is_file():
-                    rel = p.relative_to(paths.DATA_DIR).as_posix()
-                    disk[rel] = p
+        pending = [paths.MEDIA_DIR]
+        while pending:
+            directory = pending.pop()
+            prefix = directory.relative_to(paths.DATA_DIR).as_posix() + "/"
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("已取消扫描")
+                    if entry.is_dir(follow_symlinks=False):
+                        if not (hasattr(entry, "is_junction") and entry.is_junction()):
+                            pending.append(directory / entry.name)
+                    elif entry.is_file():
+                        if progress_cb and len(disk) % 100 == 0:
+                            progress_cb(len(disk), 0, "正在扫描文件目录")
+                        disk[prefix + entry.name] = directory / entry.name
+        return disk
+
+    @staticmethod
+    def _relocation_index(disk, claimed, cancel_event):
+        # Only unclaimed files can resolve a missing record. A normal startup
+        # with all originals in place never needs a size or filename index.
         by_name, by_size = {}, {}
         for p in disk.values():
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("已取消扫描")
+            if str(p) in claimed:
+                continue
             by_name.setdefault(p.name.lower(), []).append(p)
             try:
                 by_size.setdefault(p.stat().st_size, []).append(p)
             except OSError:
                 continue
-        return disk, by_name, by_size
+        return by_name, by_size
 
     @staticmethod
     def _find_moved_file(row, by_name, by_size, claimed, digests, cancel_event=None):
@@ -1076,10 +1167,8 @@ class Database:
         # Old records without a fingerprint can only identify a unique name/size match.
         return legacy_matches[0] if len(legacy_matches) == 1 else None
 
-    def _relocate_rows(self, rows, disk, by_name, by_size,
-                       claimed=None, cancel_event=None, previous_folders=()) -> int:
-        if claimed is None:
-            claimed = set()
+    def _relocate_rows(self, rows, disk, claimed, cancel_event=None, previous_folders=()) -> int:
+        by_name, by_size = self._relocation_index(disk, claimed, cancel_event)
         relocated = 0
         digests = {}
         for row in rows:
@@ -1107,7 +1196,7 @@ class Database:
         row = self.get_media(media_id)
         if row is None:
             return False
-        disk, by_name, by_size = self._disk_files()
+        disk = self._disk_files()
         if row["rel_path"] in disk:
             if row["missing"]:
                 self.set_missing([media_id], False)
@@ -1121,9 +1210,7 @@ class Database:
             str(disk[other["rel_path"]])
             for other in others if other["rel_path"] in disk
         }
-        moved = self._relocate_rows(
-            [row], disk, by_name, by_size, claimed
-        )
+        moved = self._relocate_rows([row], disk, claimed)
         if moved:
             self.sync_member_folder(media_id)
         return moved > 0
@@ -1186,7 +1273,7 @@ class Database:
                 "media_type, webp_static_stamp, display_metadata_checked, missing FROM media "
                 "WHERE media_type <> 'group'"
             ).fetchall()
-        disk, by_name, by_size = self._disk_files(cancel_event, progress_cb)
+        disk = self._disk_files(cancel_event, progress_cb)
 
         relocated = 0
         if auto_relocate:
@@ -1197,7 +1284,7 @@ class Database:
                     for r in rows if r["rel_path"] in disk
                 }
                 relocated = self._relocate_rows(
-                    unresolved, disk, by_name, by_size, claimed, cancel_event, previous_folders
+                    unresolved, disk, claimed, cancel_event, previous_folders
                 )
                 if relocated:
                     with self._lock:
@@ -1279,28 +1366,26 @@ class Database:
                 "m.id NOT IN (SELECT cover_media_id FROM media "
                 "WHERE cover_hidden = 1 AND cover_media_id IS NOT NULL)"
             )
-        if media_type:
-            if collapse:
-                clauses.append(
-                    "(m.media_type = ? OR EXISTS (SELECT 1 FROM media mm "
-                    "WHERE mm.group_id = m.id AND mm.media_type = ?))"
-                )
-                where_params.extend([media_type, media_type])
-            else:
-                clauses.append("m.media_type = ?")
-                where_params.append(media_type)
-        if author_id:
-            clauses.append("EXISTS (SELECT 1 FROM media_author ma WHERE ma.media_id = m.id AND ma.author_id = ?)")
-            where_params.append(author_id)
+
         def match_self_or_member(expression, parameters=()):
             if collapse:
                 member = expression.replace("m.", "detail.")
-                clauses.append(f"({expression} OR EXISTS (SELECT 1 FROM media detail WHERE detail.group_id = m.id AND {member}))")
+                # Only groups can have children. Skip a correlated lookup for
+                # every ordinary file that does not match the filter.
+                clauses.append(
+                    f"({expression} OR (m.media_type = 'group' AND EXISTS ("
+                    f"SELECT 1 FROM media detail WHERE detail.group_id = m.id AND {member})))"
+                )
                 where_params.extend((*parameters, *parameters))
             else:
                 clauses.append(expression)
                 where_params.extend(parameters)
 
+        if media_type:
+            match_self_or_member("m.media_type = ?", [media_type])
+        if author_id:
+            clauses.append("m.id IN (SELECT media_id FROM media_author WHERE author_id = ?)")
+            where_params.append(author_id)
         if keyword:
             pattern = _keyword_pattern(keyword)
             clause, values = _media_keyword("m", pattern, search_metadata)
@@ -1311,43 +1396,61 @@ class Database:
                 values = (*values, pattern, pattern)
             match_self_or_member(clause, values)
 
-        shapes = {"landscape": "m.width > m.height", "portrait": "m.width < m.height", "square": "m.width = m.height AND m.width > 0"}
+        # All selected attributes must match the same member of a group.
+        shapes = {
+            "landscape": "m.width > m.height",
+            "portrait": "m.width < m.height",
+            "square": "m.width = m.height AND m.width > 0",
+        }
         attribute_clauses = [shapes[orientation]] if orientation in shapes else []
         attribute_params = []
-        for column, operator, value in (("file_size", ">=", min_size), ("file_size", "<=", max_size),
-                                         ("width", ">=", min_width), ("height", ">=", min_height),
-                                         ("duration", ">=", min_duration), ("duration", "<=", max_duration)):
+        bounds = (
+            ("file_size", ">=", min_size),
+            ("file_size", "<=", max_size),
+            ("width", ">=", min_width),
+            ("height", ">=", min_height),
+            ("duration", ">=", min_duration),
+            ("duration", "<=", max_duration),
+        )
+        for column, operator, value in bounds:
             if value:
                 attribute_clauses.append(f"m.{column} {operator} ?")
                 attribute_params.append(value)
         if attribute_clauses:
             match_self_or_member(" AND ".join(attribute_clauses), attribute_params)
         if platform_id:
-            clauses.append("EXISTS (SELECT 1 FROM media_author ma JOIN author_platform ap ON ap.author_id = ma.author_id WHERE ma.media_id = m.id AND ap.platform_id = ?)")
+            clauses.append(
+                "EXISTS (SELECT 1 FROM media_author ma "
+                "JOIN author_platform ap ON ap.author_id = ma.author_id "
+                "WHERE ma.media_id = m.id AND ap.platform_id = ?)"
+            )
             where_params.append(platform_id)
-        special = {
+
+        collection_filters = {
             "untagged": "NOT EXISTS (SELECT 1 FROM media_tag mt WHERE mt.media_id = m.id)",
             "unauthored": "NOT EXISTS (SELECT 1 FROM media_author ma WHERE ma.media_id = m.id)",
             "missing": "m.missing = 1",
             "favorites": "m.favorite = 1",
             "recent": "datetime(m.imported_at) >= datetime('now', 'localtime', '-7 days')",
         }
-        if collection in special:
-            match_self_or_member(special[collection])
+        if collection in collection_filters:
+            match_self_or_member(collection_filters[collection])
         elif collection.startswith("batch:"):
             match_self_or_member("m.import_batch_id = ?", [collection[6:]])
+
         if tag_ids:
             marks = ",".join("?" * len(tag_ids))
+            match_any = tag_mode == "any"
+            comparison = ">=" if match_any else "="
             joins = (
                 " JOIN (SELECT media_id FROM media_tag "
                 f"WHERE tag_id IN ({marks}) "
-                "GROUP BY media_id HAVING COUNT(DISTINCT tag_id) = ?) t "
+                f"GROUP BY media_id HAVING COUNT(DISTINCT tag_id) {comparison} ?) t "
                 "ON t.media_id = m.id"
             )
             join_params.extend(tag_ids)
-            join_params.append(1 if tag_mode == "any" else len(set(tag_ids)))
-            if tag_mode == "any":
-                joins = joins.replace("COUNT(DISTINCT tag_id) = ?", "COUNT(DISTINCT tag_id) >= ?")
+            join_params.append(1 if match_any else len(set(tag_ids)))
+
         if exclude_tag_ids:
             marks = ",".join("?" * len(exclude_tag_ids))
             clauses.append(
@@ -1390,7 +1493,7 @@ class Database:
 
     def save_web_tag(self, label, tag_id=None, category_name="", *, return_mapping=False, **options):
         """Resolve/create the category and save a tag as one rollback-safe write."""
-        if not isinstance(label,str) or not isinstance(category_name,str):
+        if not isinstance(label, str) or not isinstance(category_name, str):
             raise ValueError("标签名称或分类名称无效")
         label, category_name = label.strip(), category_name.strip()
         if not label or max(len(label), len(category_name)) > 300:
@@ -1418,10 +1521,10 @@ class Database:
                     tag_id = existing["id"] if existing else self.conn.execute(
                         "INSERT INTO tag(name,category_id) VALUES(?,?)", (label, cid)).lastrowid
             if 'aliases' in options:
-                self._set_tag_aliases(tag_id,options['aliases'],mapping,
+                self._set_tag_aliases(tag_id, options['aliases'], mapping,
                                       renamed=original is not None and original['name'] != label)
                 self._remap_tag_references(mapping)
-            return (tag_id,mapping) if return_mapping else tag_id
+            return (tag_id, mapping) if return_mapping else tag_id
 
     def save_web_category(self, label, category_id=None, **options):
         label = label.strip()
@@ -2088,6 +2191,32 @@ class Database:
         row = self.get_media(media_id)
         return None if row is None else row["group_id"]
 
+    def mobile_files(self, after, *, everything=False, favorites=False, tags=(), groups=(), items=()):
+        """Cursor page for offline copies, including individual group members."""
+        clauses, params = [], [after]
+        if everything:
+            clauses.append("1")
+        if favorites:
+            clauses.append("(m.favorite=1 OR g.favorite=1)")
+        for values, condition in (
+            (items, "m.id IN ({})"), (groups, "m.group_id IN ({})"),
+            (tags, "EXISTS (SELECT 1 FROM media_tag t WHERE t.media_id IN (m.id,m.group_id) AND t.tag_id IN ({}))")
+        ):
+            if values:
+                clauses.append(condition.format(",".join("?" for _ in values)))
+                params.extend(values)
+        if not clauses:
+            return []
+        with self._lock:
+            return [dict(row) for row in self.conn.execute(f"""
+                SELECT m.id, m.original_name, m.alias, m.media_type, m.file_name,
+                       COALESCE(m.lossy_size,m.file_size) AS file_size,
+                       COALESCE(m.lossy_sha256, m.sha256) AS digest, m.imported_at
+                FROM media m LEFT JOIN media g ON g.id=m.group_id
+                WHERE m.id>? AND m.missing=0 AND m.media_type NOT IN ('group','other')
+                  AND ({" OR ".join(clauses)}) ORDER BY m.id LIMIT 60
+            """, params)]
+
     def list_groups(self):
         with self._lock:
             return self.conn.execute(
@@ -2462,8 +2591,11 @@ class Database:
     def _remap_tag_references(self, mapping, kind='tag'):
         if not mapping:
             return
+
         def remap(values):
             return list(dict.fromkeys(self._mapped_tag(v, mapping) for v in values))
+
+
         def batches(table, field):
             last = 0
             while True:
@@ -2472,24 +2604,25 @@ class Database:
                     return
                 yield from chunk
                 last = chunk[-1]["id"]
+
         for row in batches("smart_collection", "spec"):
             spec = json.loads(row["spec"])
             for key in ("tag_ids", "exclude_tag_ids"):
-                if kind=='tag' and key in spec:
+                if kind == 'tag' and key in spec:
                     spec[key] = remap(spec[key])
-            if kind=='author' and spec.get('author_id') in mapping:
-                spec['author_id']=self._mapped_tag(spec['author_id'],mapping)
+            if kind == 'author' and spec.get('author_id') in mapping:
+                spec['author_id'] = self._mapped_tag(spec['author_id'], mapping)
             self.conn.execute("UPDATE smart_collection SET spec=? WHERE id=?", (json.dumps(spec), row["id"]))
         for row in batches("record_archive", "payload"):
             payload = json.loads(row["payload"])
             tags = {}
-            field='tags' if kind=='tag' else 'authors'
+            field = 'tags' if kind == 'tag' else 'authors'
             for tid, auto in payload["annotations"][field]:
                 tid = self._mapped_tag(tid, mapping)
                 tags[tid] = min(auto, tags.get(tid, 1))
             payload["annotations"][field] = list(tags.items())
-            if kind=='author' and 'author_covers' in payload:
-                payload['author_covers']=remap(payload['author_covers'])
+            if kind == 'author' and 'author_covers' in payload:
+                payload['author_covers'] = remap(payload['author_covers'])
             self.conn.execute("UPDATE record_archive SET payload=? WHERE id=?", (json.dumps(payload), row["id"]))
 
     def merge_tag_aliases(self, incoming, tag_map):
@@ -2660,15 +2793,15 @@ class Database:
 
     def author_aliases(self, author_id):
         with self._lock:
-            author=self.get_author(author_id)
-            return [r['name'] for r in self.conn.execute('SELECT name FROM author_alias WHERE author_id=? ORDER BY name_key',(author_id,)) if author and r['name'].casefold()!=author['name_key']]
+            author = self.get_author(author_id)
+            return [r['name'] for r in self.conn.execute('SELECT name FROM author_alias WHERE author_id=? ORDER BY name_key', (author_id,)) if author and r['name'].casefold() != author['name_key']]
 
     def web_authors(self):
         with self._lock:
-            aliases={}
+            aliases = {}
             for row in self.conn.execute('SELECT * FROM author_alias ORDER BY name_key'):
-                aliases.setdefault(row['author_id'],[]).append(row['name'])
-            return [{**dict(r),'aliases':[n for n in aliases.get(r['id'],[]) if n.casefold()!=r['name_key']]} for r in self.list_authors()]
+                aliases.setdefault(row['author_id'], []).append(row['name'])
+            return [{**dict(r), 'aliases': [n for n in aliases.get(r['id'], []) if n.casefold() != r['name_key']]} for r in self.list_authors()]
 
     def _author_filter(self, keyword, empty_only):
         where = []
@@ -2730,66 +2863,73 @@ class Database:
     def find_author(self, name):
         name = (name or "").strip()
         with self._lock:
-            direct=self.conn.execute(
+            direct = self.conn.execute(
                 "SELECT * FROM author WHERE name_key = ?", (name.casefold(),)
             ).fetchone()
-            return direct or self.conn.execute('SELECT a.* FROM author_alias aa JOIN author a ON a.id=aa.author_id WHERE aa.name_key=?',(name.casefold(),)).fetchone()
+            return direct or self.conn.execute('SELECT a.* FROM author_alias aa JOIN author a ON a.id=aa.author_id WHERE aa.name_key=?', (name.casefold(),)).fetchone()
 
     def _merge_author(self, source, target):
-        old=self.get_author(source)
-        self.conn.execute('INSERT INTO media_author(media_id,author_id,auto) SELECT media_id,?,auto FROM media_author WHERE author_id=? ON CONFLICT(media_id,author_id) DO UPDATE SET auto=MIN(media_author.auto,excluded.auto)',(target,source))
-        self.conn.execute('INSERT OR IGNORE INTO author_platform SELECT ?,platform_id FROM author_platform WHERE author_id=?',(target,source))
-        self.conn.execute('INSERT OR IGNORE INTO author_link(author_id,url,alias,host) SELECT ?,url,alias,host FROM author_link WHERE author_id=?',(target,source))
-        self.conn.execute('INSERT OR IGNORE INTO author_avatar SELECT ?,content,mime FROM author_avatar WHERE author_id=?',(target,source))
-        self.conn.execute("UPDATE author SET cover_media_id=COALESCE(cover_media_id,?),introduction=CASE WHEN introduction='' THEN ? ELSE introduction END WHERE id=?",(old['cover_media_id'],old['introduction'],target))
-        self.conn.execute('UPDATE author_alias SET author_id=? WHERE author_id=?',(target,source))
-        self.conn.execute('DELETE FROM author WHERE id=?',(source,))
+        old = self.get_author(source)
+        self.conn.execute('INSERT INTO media_author(media_id,author_id,auto) SELECT media_id,?,auto FROM media_author WHERE author_id=? ON CONFLICT(media_id,author_id) DO UPDATE SET auto=MIN(media_author.auto,excluded.auto)', (target, source))
+        self.conn.execute('INSERT OR IGNORE INTO author_platform SELECT ?,platform_id FROM author_platform WHERE author_id=?', (target, source))
+        self.conn.execute('INSERT OR IGNORE INTO author_link(author_id,url,alias,host) SELECT ?,url,alias,host FROM author_link WHERE author_id=?', (target, source))
+        self.conn.execute('INSERT OR IGNORE INTO author_avatar SELECT ?,content,mime FROM author_avatar WHERE author_id=?', (target, source))
+        self.conn.execute("UPDATE author SET cover_media_id=COALESCE(cover_media_id,?),introduction=CASE WHEN introduction='' THEN ? ELSE introduction END WHERE id=?", (old['cover_media_id'], old['introduction'], target))
+        self.conn.execute('UPDATE author_alias SET author_id=? WHERE author_id=?', (target, source))
+        self.conn.execute('DELETE FROM author WHERE id=?', (source,))
 
     def _set_author_aliases(self, aid, values):
-        names=self._alias_names(values)
-        main=self.get_author(aid)
-        if names: names.setdefault(main['name_key'],main['name'])
-        sources=set()
-        candidates={r['name_key']:r['id'] for r in self.conn.execute('SELECT id,name_key FROM author')}
-        owners={r['name_key']:r['author_id'] for r in self.conn.execute('SELECT * FROM author_alias')}
-        pending=list(names)
+        names = self._alias_names(values)
+        main = self.get_author(aid)
+        if names:
+            names.setdefault(main['name_key'], main['name'])
+        sources = set()
+        candidates = {r['name_key']: r['id'] for r in self.conn.execute('SELECT id,name_key FROM author')}
+        owners = {r['name_key']: r['author_id'] for r in self.conn.execute('SELECT * FROM author_alias')}
+        pending = list(names)
         while pending:
-            key=pending.pop()
-            for source in {candidates.get(key),owners.get(key)}-{None,aid}-sources:
+            key = pending.pop()
+            for source in {candidates.get(key), owners.get(key)}-{None, aid}-sources:
                 sources.add(source)
-                old=self.get_author(source)
-                extras=[old['name'],*[r[0] for r in self.conn.execute('SELECT name FROM author_alias WHERE author_id=?',(source,))]]
+                old = self.get_author(source)
+                extras = [old['name'], *[r[0] for r in self.conn.execute('SELECT name FROM author_alias WHERE author_id=?', (source,))]]
                 for name in extras:
                     if name.casefold() not in names:
-                        names[name.casefold()]=name;pending.append(name.casefold())
-        if len(names)>1001: raise ValueError('合并后发布者别名超过1000项')
-        for source in sources: self._merge_author(source,aid)
-        self.conn.execute('DELETE FROM author_alias WHERE author_id=?',(aid,))
-        self.conn.executemany('INSERT INTO author_alias VALUES(?,?,?)',[(key,name,aid) for key,name in names.items()])
-        mapping={source:aid for source in sources}
-        self._remap_tag_references(mapping,'author')
+                        names[name.casefold()] = name
+                        pending.append(name.casefold())
+        if len(names)>1001:
+            raise ValueError('合并后发布者别名超过1000项')
+        for source in sources:
+            self._merge_author(source, aid)
+        self.conn.execute('DELETE FROM author_alias WHERE author_id=?', (aid,))
+        self.conn.executemany('INSERT INTO author_alias VALUES(?,?,?)', [(key, name, aid) for key, name in names.items()])
+        mapping = {source: aid for source in sources}
+        self._remap_tag_references(mapping, 'author')
         return mapping
 
     def merge_author_aliases(self, rows, author_map):
-        with self._lock,self.conn:
-            mapping={};grouped={}
+        with self._lock, self.conn:
+            mapping = {}
+            grouped = {}
             for row in rows:
-                aid=author_map.get(row['author_id'])
-                if aid is None: continue
-                owner=self.find_author(row['name'])
-                if owner and owner['id']!=aid: continue
-                grouped.setdefault(aid,[]).append(row['name'])
-            for aid,values in grouped.items():
-                aid=self._mapped_tag(aid,mapping)
-                key=self.get_author(aid)['name_key']
-                names={n.casefold():n for n in self.author_aliases(aid)+values if n.casefold()!=key}
-                mapping.update(self._set_author_aliases(aid,list(names.values())))
-            return {old:self._mapped_tag(new,mapping) for old,new in author_map.items()}
+                aid = author_map.get(row['author_id'])
+                if aid is None:
+                    continue
+                owner = self.find_author(row['name'])
+                if owner and owner['id'] != aid:
+                    continue
+                grouped.setdefault(aid, []).append(row['name'])
+            for aid, values in grouped.items():
+                aid = self._mapped_tag(aid, mapping)
+                key = self.get_author(aid)['name_key']
+                names = {n.casefold(): n for n in self.author_aliases(aid)+values if n.casefold() != key}
+                mapping.update(self._set_author_aliases(aid, list(names.values())))
+            return {old: self._mapped_tag(new, mapping) for old, new in author_map.items()}
 
     def _reserve_author_name(self, aid, name):
-        if self.conn.execute('SELECT 1 FROM author_alias WHERE author_id=? LIMIT 1',(aid,)).fetchone():
-            self.conn.execute('INSERT OR IGNORE INTO author_alias VALUES(?,?,?)',(name.casefold(),name,aid))
-            if self.conn.execute('SELECT COUNT(*) FROM author_alias WHERE author_id=?',(aid,)).fetchone()[0]>1001:
+        if self.conn.execute('SELECT 1 FROM author_alias WHERE author_id=? LIMIT 1', (aid,)).fetchone():
+            self.conn.execute('INSERT OR IGNORE INTO author_alias VALUES(?,?,?)', (name.casefold(), name, aid))
+            if self.conn.execute('SELECT COUNT(*) FROM author_alias WHERE author_id=?', (aid,)).fetchone()[0]>1001:
                 raise ValueError('发布者别名超过1000项')
 
     def add_author(self, name, cover_media_id=None) -> int:
@@ -2845,11 +2985,11 @@ class Database:
         existing = self.find_author(name)
         if existing and existing["id"] != author_id:
             raise ValueError(f"发布者“{name}”已存在")
-        with self._lock,self.conn:
+        with self._lock, self.conn:
             self.conn.execute(
                 "UPDATE author SET name = ?, name_key = ? WHERE id = ?", (name, name.casefold(), author_id)
             )
-            self._reserve_author_name(author_id,name)
+            self._reserve_author_name(author_id, name)
 
     def set_author_cover(self, author_id, cover_media_id) -> None:
         with self._lock:
@@ -3073,7 +3213,7 @@ class Database:
                     "favorite": row["favorite"], "notes": row["notes"],
                     "alias": row["alias"], "description": row["description"],
                     "source_context": row["source_context"], "published_at": row["published_at"],
-                    "original_name":row["original_name"], "cover_media_id":row["cover_media_id"], "cover_hidden":row["cover_hidden"],
+                    "original_name": row["original_name"], "cover_media_id": row["cover_media_id"], "cover_hidden": row["cover_hidden"],
                     "links": self.get_links("media", mid),
                 }
                 if mid in member_groups:
@@ -3081,7 +3221,7 @@ class Database:
         return result
 
     def restore_annotations(self, snapshot, *, group_changes=None):
-        cover_changes=[]
+        cover_changes = []
         with self._group_file_write() as changes:
             for mid, values in snapshot.items():
                 prior = self.get_media(mid)
@@ -3095,7 +3235,8 @@ class Database:
                 self.conn.executemany("INSERT INTO media_author VALUES (?, ?, ?)", [(mid, *v) for v in values["authors"]])
                 self.conn.execute("UPDATE media SET favorite = ?, notes = ? WHERE id = ?",
                                   (values["favorite"], values["notes"], mid))
-                if "cover_media_id" in values and self.get_media(mid)["cover_media_id"]!=values["cover_media_id"]:cover_changes.append(mid)
+                if "cover_media_id" in values and self.get_media(mid)["cover_media_id"] != values["cover_media_id"]:
+                    cover_changes.append(mid)
                 for field in ("alias", "description", "original_name", "cover_media_id", "cover_hidden", "source_context", "published_at"):
                     if field in values:
                         self.conn.execute(f"UPDATE media SET {field}=? WHERE id=?", (values[field], mid))
@@ -3118,7 +3259,8 @@ class Database:
         self._sync_groups_for_media(list(snapshot))
         for gid in group_changes or ():
             self.retry_group_cover(gid)
-        for mid in cover_changes:self.refresh_media_cover(mid)
+        for mid in cover_changes:
+            self.refresh_media_cover(mid)
 
     def prepare_archive(self, media_id, file_trashed=False, *, trash_identity=None):
         with self._lock, self.conn:
@@ -3253,12 +3395,12 @@ class Database:
                         positions = dict(self.conn.execute("SELECT media_id,position FROM media_group WHERE group_id=?", (gid,)))
                     else:
                         positions = {m: archived.get("member_positions", {}).get(str(m), i)
-                                     for i,m in enumerate(archived["members"])}
+                                     for i, m in enumerate(archived["members"])}
                     mid = media["id"]
                     if mid not in positions:
                         pos = data["group_position"] or 0
                         if pos in positions.values():
-                            positions = {m: p + (p >= pos) for m,p in positions.items()}
+                            positions = {m: p + (p >= pos) for m, p in positions.items()}
                         positions[mid] = pos
                         members = sorted(positions, key=positions.get)
                         if active:
@@ -3290,6 +3432,19 @@ class Database:
             self.conn.execute("INSERT INTO import_batch(id,created_at,status) VALUES(?,?,?)", (batch_id, self.now_iso(), "running"))
         return batch_id
 
+    def import_batch_members(self, batch_id):
+        """Only rows still owned by this batch can be resumed after a restart."""
+        with self._lock:
+            if not self.conn.execute("SELECT 1 FROM import_batch WHERE id=?", (batch_id,)).fetchone():
+                raise ValueError("原导入记录不存在，请核对当前媒体库。")
+            return [dict(r) for r in self.conn.execute(
+                "SELECT id,sha256,group_id FROM media WHERE import_batch_id=? ORDER BY id", (batch_id,))]
+
+    def cancel_running_import(self, batch_id):
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE import_batch SET status='cancelled' WHERE id=? AND status='running'",
+                              (batch_id,))
+
     def finish_import_batch(self, batch_id, stats):
         with self._lock, self.conn:
             ids = stats.get("imported", [])
@@ -3297,9 +3452,11 @@ class Database:
             self.conn.execute("UPDATE import_batch SET status=?,result=? WHERE id=?",
                               ("cancelled" if stats.get("cancelled") else "finished", json.dumps(stats, ensure_ascii=False), batch_id))
 
-    def list_import_batches(self):
+    def list_import_batches(self, *, summary=False):
+        fields = "id, created_at, status" if summary else "*"
         with self._lock:
-            return [dict(r) for r in self.conn.execute("SELECT * FROM import_batch ORDER BY created_at DESC LIMIT 30")]
+            return [dict(r) for r in self.conn.execute(
+                f"SELECT {fields} FROM import_batch ORDER BY created_at DESC LIMIT 30")]
 
 
     def group_snapshot(self):
@@ -3326,8 +3483,8 @@ class Database:
                 else:
                     self.conn.execute("UPDATE media SET original_name=?,file_name=?,alias=? WHERE id=?",
                                       (values['original_name'], values['file_name'], values.get('alias'), gid))
-                self.conn.executemany("INSERT INTO media_group(group_id,media_id,position) VALUES(?,?,?)", [(gid,mid,pos) for pos,mid in enumerate(state["members"])])
-                self.conn.executemany("UPDATE media SET group_id = ? WHERE id = ?", [(gid,mid) for mid in state["members"]])
+                self.conn.executemany("INSERT INTO media_group(group_id,media_id,position) VALUES(?,?,?)", [(gid, mid, pos) for pos, mid in enumerate(state["members"])])
+                self.conn.executemany("UPDATE media SET group_id = ? WHERE id = ?", [(gid, mid) for mid in state["members"]])
         for gid, state in snapshot.items():
             if state is not None:
                 self.restore_annotations({gid: state["annotations"]})
@@ -3387,7 +3544,7 @@ class Database:
             return [dict(row) for row in self.conn.execute("""
                 SELECT position,total,media_id FROM capture_member WHERE work_key=?
                 UNION ALL SELECT 0,0,l.media_id FROM media_link l JOIN media m ON m.id=l.media_id
-                WHERE l.url=? AND m.media_type!='group' LIMIT 2000""", (key,source))]
+                WHERE l.url=? AND m.media_type!='group' LIMIT 2000""", (key, source))]
 
     def record_capture_members(self, key, total, members):
         with self._lock, self.conn:
@@ -3473,14 +3630,16 @@ class Database:
 
     def merge_source_context(self, mid, context):
         from .web.source_context import normalize_source_context
-        context=normalize_source_context(context)
-        if not context: return
-        with self._lock,self.conn:
-            row=self.get_media(mid)
-            if row is None: raise ValueError('媒体已移除')
-            existing=json.loads(row['source_context'])
-            if not existing or (existing.get('url')==context['url'] and context['comments']):
-                self.conn.execute('UPDATE media SET source_context=? WHERE id=?',(json.dumps(context,ensure_ascii=False),mid))
+        context = normalize_source_context(context)
+        if not context:
+            return
+        with self._lock, self.conn:
+            row = self.get_media(mid)
+            if row is None:
+                raise ValueError('媒体已移除')
+            existing = json.loads(row['source_context'])
+            if not existing or (existing.get('url') == context['url'] and context['comments']):
+                self.conn.execute('UPDATE media SET source_context=? WHERE id=?', (json.dumps(context, ensure_ascii=False), mid))
 
     def tag_review_snapshot(self, tag_ids=None):
         wanted = set(tag_ids) if tag_ids is not None else None
@@ -3506,16 +3665,16 @@ class Database:
 
     def apply_tag_review(self, proposals, expected):
         """Commit only reviewed shared-tag changes, without a placeholder media record."""
-        if not isinstance(proposals,list) or not proposals or not isinstance(expected,dict):
+        if not isinstance(proposals, list) or not proposals or not isinstance(expected, dict):
             raise ValueError("请选择要保存的整理建议")
         sources, targets, operations, changes, splits = {}, set(), set(), {}, {}
         for p in proposals:
-            if not isinstance(p,dict) or type(p.get("id")) is not int or p.get("action") not in ("merge","move","rename","split"):
+            if not isinstance(p, dict) or type(p.get("id")) is not int or p.get("action") not in ("merge", "move", "rename", "split"):
                 raise ValueError("整理建议无效")
             tid, action = p["id"], p["action"]
-            if (tid,action) in operations:
+            if (tid, action) in operations:
                 raise ValueError("同一标签有重复建议")
-            operations.add((tid,action))
+            operations.add((tid, action))
             if action == "merge":
                 target = p.get("target_id")
                 if type(target) is not int or target == tid:
@@ -3524,51 +3683,51 @@ class Database:
                 targets.add(target)
             elif action == "split":
                 parts = p.get("parts")
-                if not isinstance(parts,list) or not 2 <= len(parts) <= 6:
+                if not isinstance(parts, list) or not 2 <= len(parts) <= 6:
                     raise ValueError("拆分需要 2 至 6 个新标签")
                 for part in parts:
-                    if not isinstance(part,dict) or any(not isinstance(part.get(k),str) or
-                            not 0 < len(part[k].strip()) <= 300 or any(ord(c)<32 for c in part[k]) for k in ("name","category")):
+                    if not isinstance(part, dict) or any(not isinstance(part.get(k), str) or
+                            not 0 < len(part[k].strip()) <= 300 or any(ord(c)<32 for c in part[k]) for k in ("name", "category")):
                         raise ValueError("拆出的标签需要有效的名称和分类")
                 splits[tid] = parts
             else:
                 field = "name" if action == "rename" else "category"
                 value = p.get(field)
-                if not isinstance(value,str) or not 0 < len(value.strip()) <= 300 or any(ord(c)<32 for c in value):
+                if not isinstance(value, str) or not 0 < len(value.strip()) <= 300 or any(ord(c)<32 for c in value):
                     raise ValueError("名称或分类无效")
-                changes.setdefault(tid,{"id":tid})["name" if action=="rename" else "category_name"] = value.strip()
+                changes.setdefault(tid, {"id": tid})["name" if action == "rename" else "category_name"] = value.strip()
         if sources.keys() & (changes.keys() | targets | splits.keys()) or splits.keys() & changes.keys():
             raise ValueError("同一标签有互相冲突的整理建议，请分别核对拆分、合并和其它修改后保存")
         with self._lock, self.conn:
             states, versions = self.tag_review_snapshot(sources.keys() | targets | changes.keys() | splits.keys())
-            if any(expected.get(k)!=v for k,v in versions.items()):
+            if any(expected.get(k) != v for k, v in versions.items()):
                 raise ValueError("标签在审核期间已变化，请重新生成建议")
             merged_by_target = {}
-            for source,target in sources.items():
-                merged_by_target.setdefault(target,[]).append(source)
-            for target in targets | {tid for tid,c in changes.items() if "name" in c}:
-                change = changes.setdefault(target,{"id":target})
-                merged = merged_by_target.get(target,[])
+            for source, target in sources.items():
+                merged_by_target.setdefault(target, []).append(source)
+            for target in targets | {tid for tid, c in changes.items() if "name" in c}:
+                change = changes.setdefault(target, {"id": target})
+                merged = merged_by_target.get(target, [])
                 names = {}
-                for tid in [target,*merged]:
-                    for n in [states[tid]["name"],*states[tid]["aliases"]]:
+                for tid in [target, *merged]:
+                    for n in [states[tid]["name"], *states[tid]["aliases"]]:
                         names[n.casefold()] = n
-                main = change.get("name",states[target]["name"])
-                names.pop(main.casefold(),None)
-                change.update(aliases=list(names.values()) or [main],merge_ids=merged)
-            mapping,_ = self._prepare_editor_tags([], list(changes.values()))
+                main = change.get("name", states[target]["name"])
+                names.pop(main.casefold(), None)
+                change.update(aliases=list(names.values()) or [main], merge_ids=merged)
+            mapping, _ = self._prepare_editor_tags([], list(changes.values()))
             if mapping != sources:
                 raise ValueError("同类名称还涉及未确认的标签，已取消本次修改。请在标签页核对并手动合并。")
-            for tid,parts in splits.items():
+            for tid, parts in splits.items():
                 names = {states[tid]["name"].casefold()}
                 for part in parts:
                     name, category = part["name"].strip(), part["category"].strip()
-                    self.conn.execute("INSERT OR IGNORE INTO category(name) VALUES(?)",(category,))
-                    cid = self.conn.execute("SELECT id FROM category WHERE name=?",(category,)).fetchone()[0]
-                    if name.casefold() in names or self.find_tag(name,cid):
+                    self.conn.execute("INSERT OR IGNORE INTO category(name) VALUES(?)", (category,))
+                    cid = self.conn.execute("SELECT id FROM category WHERE name=?", (category,)).fetchone()[0]
+                    if name.casefold() in names or self.find_tag(name, cid):
                         raise ValueError("拆出的标签名称重复或已存在，请重新核对")
                     names.add(name.casefold())
-                    self.conn.execute("INSERT INTO tag(name,category_id) VALUES(?,?)",(name,cid))
+                    self.conn.execute("INSERT INTO tag(name,category_id) VALUES(?,?)", (name, cid))
             return mapping
 
     def _prepare_editor_tags(self, items, taxonomy):
@@ -3588,6 +3747,7 @@ class Database:
                 raise ValueError("标签名称不能为空且不能超过300字符")
             if change.get("delete") and any(k in change for k in ("name", "aliases", "category_name", "merge_ids")):
                 raise ValueError("不能同时删除和修改同一个标签")
+
         def category(value):
             if not isinstance(value, str) or len(value) > 300:
                 raise ValueError("分类名称无效")
@@ -3596,6 +3756,7 @@ class Database:
                 return None
             self.conn.execute("INSERT OR IGNORE INTO category(name) VALUES(?)", (value,))
             return self.conn.execute("SELECT id FROM category WHERE name=?", (value,)).fetchone()[0]
+
         # Free the previous spelling before resolving any new draft tag that uses it.
         for change in taxonomy:
             if "name" in change and "aliases" not in change:
@@ -3624,6 +3785,7 @@ class Database:
                 else:
                     tid = found["id"]
                 named[key] = tid
+
         def aliases(tid, entry, new_name=None):
             sources = entry.get("merge_ids", [])
             if not isinstance(sources, list) or len(sources) > 2000 or any(type(v) is not int for v in sources):
@@ -3639,6 +3801,7 @@ class Database:
             if renamed:
                 self.conn.execute("UPDATE tag SET name=? WHERE id=?", (new_name.strip(), tid))
             self._set_tag_aliases(tid, entry["aliases"], mapping, renamed=renamed)
+
         for change in taxonomy:
             if "aliases" in change:
                 aliases(change["id"], change, change.get("name"))
@@ -3681,10 +3844,12 @@ class Database:
         Group inheritance is recomputed after the transaction, preserving manual marks.
         Existing author metadata is reused; capture never replaces a profile.
         """
+
         def label(value):
             if not isinstance(value, str) or not value.strip() or len(value) > 300:
                 raise ValueError("名称不能为空且不能超过300字符")
             return value.strip()
+
         if not isinstance(items, list) or not 1 <= len(items) <= 20000 or len(taxonomy) > 2000:
             raise ValueError("编辑内容过多或为空")
         covers = []
@@ -3694,7 +3859,8 @@ class Database:
             for item in items:
                 mid = int(item["id"])
                 old = self.get_media(mid)
-                if old is None: raise ValueError("媒体已移除")
+                if old is None:
+                    raise ValueError("媒体已移除")
                 if "expected_group_id" in item and old["group_id"] != item["expected_group_id"]:
                     raise ValueError("组成员归属已变化，请重新核对")
                 if old['media_type'] == 'group' and any(key in item and item[key] != old[key] for key in ('alias', 'original_name')):
@@ -3713,37 +3879,46 @@ class Database:
                     updates['published_at'] = normalize_published_at(item['published_at'])
                 if 'source_context' in item:
                     from .web.source_context import normalize_source_context
-                    updates['source_context']=json.dumps(normalize_source_context(item['source_context']),ensure_ascii=False)
-                for field, limit in (("alias",300),("description",100000),("notes",100000),("original_name",300)):
+                    updates['source_context'] = json.dumps(normalize_source_context(item['source_context']), ensure_ascii=False)
+                for field, limit in (("alias", 300), ("description", 100000), ("notes", 100000), ("original_name", 300)):
                     if field in item:
                         value = item[field]
-                        if not isinstance(value, str) or len(value) > limit: raise ValueError("文字内容无效或过长")
+                        if not isinstance(value, str) or len(value) > limit:
+                            raise ValueError("文字内容无效或过长")
                         if field == "original_name" or (field == "alias" and not value.strip()):
                             value = value.strip()
                         updates[field] = value
-                if "favorite" in item: updates["favorite"] = int(bool(item["favorite"]))
+                if "favorite" in item:
+                    updates["favorite"] = int(bool(item["favorite"]))
                 if "cover_media_id" in item:
                     cover = item["cover_media_id"]
                     if cover is not None:
                         row = self.get_media(cover)
-                        if row is None or row["media_type"] not in ("image", "animation"): raise ValueError("封面必须是已有图片或动图")
+                        if row is None or row["media_type"] not in ("image", "animation"):
+                            raise ValueError("封面必须是已有图片或动图")
                     updates["cover_media_id"] = cover
-                    if cover != old["cover_media_id"]: covers.append(mid)
+                    if cover != old["cover_media_id"]:
+                        covers.append(mid)
                 if "cover_hidden" in item:
                     updates["cover_hidden"] = int(bool(item["cover_hidden"]))
                 if updates:
                     self.conn.execute("UPDATE media SET "+",".join(f"{key}=?" for key in updates)+" WHERE id=?", (*updates.values(), mid))
-                if "links" in item: self._put_links("media", mid, item["links"])
-                for field, table, key in (("tags","tag","tag_id"),("authors","author","author_id")):
+                if "links" in item:
+                    self._put_links("media", mid, item["links"])
+                for field, table, key in (("tags", "tag", "tag_id"), ("authors", "author", "author_id")):
                     # Missing field means unchanged; delta mode preserves mixed bulk values.
                     values = item.get(field)
-                    if values is None: continue
-                    if not isinstance(values,list) or len(values)>2000: raise ValueError("标记过多")
+                    if values is None:
+                        continue
+                    if not isinstance(values, list) or len(values)>2000:
+                        raise ValueError("标记过多")
                     resolved = []
                     for entry in values:
-                        if isinstance(entry,int):
-                            if field == "tags": entry = self._mapped_tag(entry, mapping)
-                            if not self.conn.execute(f"SELECT 1 FROM {table} WHERE id=?", (entry,)).fetchone(): raise ValueError("标记已删除")
+                        if isinstance(entry, int):
+                            if field == "tags":
+                                entry = self._mapped_tag(entry, mapping)
+                            if not self.conn.execute(f"SELECT 1 FROM {table} WHERE id=?", (entry,)).fetchone():
+                                raise ValueError("标记已删除")
                             resolved.append(entry)
                             continue
                         text = label(entry["name"])
@@ -3751,34 +3926,38 @@ class Database:
                             resolved.append(self._mapped_tag(named[(text, entry.get("category_name", "").strip())], mapping))
                         else:
                             found = self.find_author(text)
-                            aid = found[0] if found else self.conn.execute("INSERT INTO author(name,name_key,created_at,introduction) VALUES(?,?,?,?)",(text,text.casefold(),self.now_iso(),"")).lastrowid
+                            aid = found[0] if found else self.conn.execute("INSERT INTO author(name,name_key,created_at,introduction) VALUES(?,?,?,?)", (text, text.casefold(), self.now_iso(), "")).lastrowid
                             resolved.append(aid)
                             existing = self.get_links("author", aid)
                             extra = entry.get("links", [])
-                            if extra: self._put_links("author",aid,existing + [v for v in extra if v["url"] not in {r["url"] for r in existing}])
+                            if extra:
+                                self._put_links("author", aid, existing + [v for v in extra if v["url"] not in {r["url"] for r in existing}])
                             for platform in entry.get("platforms", []):
                                 platform = label(platform)
-                                self.conn.execute("INSERT OR IGNORE INTO platform(name,name_key) VALUES(?,?)", (platform,platform.casefold()))
-                                pid = self.conn.execute("SELECT id FROM platform WHERE name_key=?",(platform.casefold(),)).fetchone()[0]
-                                self.conn.execute("INSERT OR IGNORE INTO author_platform VALUES(?,?)",(aid,pid))
+                                self.conn.execute("INSERT OR IGNORE INTO platform(name,name_key) VALUES(?,?)", (platform, platform.casefold()))
+                                pid = self.conn.execute("SELECT id FROM platform WHERE name_key=?", (platform.casefold(),)).fetchone()[0]
+                                self.conn.execute("INSERT OR IGNORE INTO author_platform VALUES(?,?)", (aid, pid))
                     relation = "media_" + table
                     if item.get("delta"):
-                        for remove in item.get("remove_"+field,[]):
-                            if field == "tags": remove = self._mapped_tag(int(remove), mapping)
-                            self.conn.execute(f"DELETE FROM {relation} WHERE media_id=? AND {key}=?", (mid,int(remove)))
+                        for remove in item.get("remove_"+field, []):
+                            if field == "tags":
+                                remove = self._mapped_tag(int(remove), mapping)
+                            self.conn.execute(f"DELETE FROM {relation} WHERE media_id=? AND {key}=?", (mid, int(remove)))
                     else:
                         # Preserve inherited flags for entries which have not been changed.
                         marks = ",".join("?" for _ in resolved)
-                        self.conn.execute(f"DELETE FROM {relation} WHERE media_id=?" + (f" AND {key} NOT IN ({marks})" if marks else ""), (mid,*resolved))
-                    self.conn.executemany(f"INSERT OR IGNORE INTO {relation}(media_id,{key},auto) VALUES(?,?,0)",[(mid,v) for v in resolved])
+                        self.conn.execute(f"DELETE FROM {relation} WHERE media_id=?" + (f" AND {key} NOT IN ({marks})" if marks else ""), (mid, *resolved))
+                    self.conn.executemany(f"INSERT OR IGNORE INTO {relation}(media_id,{key},auto) VALUES(?,?,0)", [(mid, v) for v in resolved])
             for gid, removed in removals.items():
                 members = self.get_group_media_ids(gid)
                 if not removed.issubset(members):
                     raise ValueError("组成员列表已变化，请重新核对。")
                 self._write_group_members(gid, [mid for mid in members if mid not in removed], None)
         self._sync_groups_for_media([int(r["id"]) for r in items])
-        for gid in removals: self.retry_group_cover(gid)
-        for mid in covers: self.refresh_media_cover(mid)
+        for gid in removals:
+            self.retry_group_cover(gid)
+        for mid in covers:
+            self.refresh_media_cover(mid)
         return {**{tid: self._mapped_tag(tid, mapping) for tid in mapping},
                 **{change["id"]: None for change in taxonomy if change.get("delete")}}
 
@@ -3791,83 +3970,92 @@ class Database:
             tables = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             with self._lock, self.conn:
                 if 'capture_member' in tables:
-                    members = ((r['work_key'],r['position'],r['total'],media_map[r['media_id']])
+                    members = ((r['work_key'], r['position'], r['total'], media_map[r['media_id']])
                                for r in source.execute("SELECT * FROM capture_member") if r['media_id'] in media_map)
-                    self.conn.executemany("INSERT OR IGNORE INTO capture_member VALUES(?,?,?,?)",members)
-                for kind, mapping in (("media",media_map),("author",author_map)):
-                    if kind+"_link" not in tables: continue
-                    for old,new in mapping.items():
-                        incoming = [dict(r) for r in source.execute(f"SELECT url,alias FROM {kind}_link WHERE {kind}_id=?",(old,))]
-                        current = self.get_links(kind,new)
-                        self._put_links(kind,new,current+[r for r in incoming if r["url"] not in {v["url"] for v in current}])
-                columns={r[1] for r in source.execute("PRAGMA table_info(media)")}
+                    self.conn.executemany("INSERT OR IGNORE INTO capture_member VALUES(?,?,?,?)", members)
+                for kind, mapping in (("media", media_map), ("author", author_map)):
+                    if kind+"_link" not in tables:
+                        continue
+                    for old, new in mapping.items():
+                        incoming = [dict(r) for r in source.execute(f"SELECT url,alias FROM {kind}_link WHERE {kind}_id=?", (old,))]
+                        current = self.get_links(kind, new)
+                        self._put_links(kind, new, current+[r for r in incoming if r["url"] not in {v["url"] for v in current}])
+                columns = {r[1] for r in source.execute("PRAGMA table_info(media)")}
                 if "published_at" in columns:
-                    for old,new in media_map.items():
-                        row=source.execute("SELECT published_at FROM media WHERE id=?",(old,)).fetchone()
-                        if row: self.conn.execute("UPDATE media SET published_at=COALESCE(published_at,?) WHERE id=?",(normalize_published_at(row[0]),new))
+                    for old, new in media_map.items():
+                        row = source.execute("SELECT published_at FROM media WHERE id=?", (old,)).fetchone()
+                        if row:
+                            self.conn.execute("UPDATE media SET published_at=COALESCE(published_at,?) WHERE id=?", (normalize_published_at(row[0]), new))
                 if "description" in columns:
-                    for old,new in media_map.items():
-                        row=source.execute("SELECT description FROM media WHERE id=?",(old,)).fetchone()
-                        if row: self.conn.execute("UPDATE media SET description=? WHERE id=? AND description=''",(row[0],new))
+                    for old, new in media_map.items():
+                        row = source.execute("SELECT description FROM media WHERE id=?", (old,)).fetchone()
+                        if row:
+                            self.conn.execute("UPDATE media SET description=? WHERE id=? AND description=''", (row[0], new))
                 if 'source_context' in columns:
                     from .web.source_context import normalize_source_context
-                    for old,new in media_map.items():
-                        row=source.execute('SELECT source_context FROM media WHERE id=?',(old,)).fetchone()
+                    for old, new in media_map.items():
+                        row = source.execute('SELECT source_context FROM media WHERE id=?', (old,)).fetchone()
                         if row:
-                            context=normalize_source_context(json.loads(row[0]))
-                            self.conn.execute("UPDATE media SET source_context=? WHERE id=? AND source_context='{}'",(json.dumps(context),new))
+                            context = normalize_source_context(json.loads(row[0]))
+                            self.conn.execute("UPDATE media SET source_context=? WHERE id=? AND source_context='{}'", (json.dumps(context), new))
                 if "author_avatar" in tables:
                     for r in source.execute("SELECT * FROM author_avatar"):
                         if r["author_id"] in author_map:
-                            self.conn.execute("INSERT OR IGNORE INTO author_avatar VALUES(?,?,?)",(author_map[r["author_id"]],r["content"],r["mime"]))
+                            self.conn.execute("INSERT OR IGNORE INTO author_avatar VALUES(?,?,?)", (author_map[r["author_id"]], r["content"], r["mime"]))
                 if "site_icon" in tables:
                     for r in source.execute("SELECT * FROM site_icon WHERE status='ok'"):
-                        self.conn.execute("UPDATE site_icon SET content=?,mime=?,status='ok' WHERE host=? AND status!='ok'",(r["content"],r["mime"],r["host"]))
+                        self.conn.execute("UPDATE site_icon SET content=?,mime=?,status='ok' WHERE host=? AND status!='ok'", (r["content"], r["mime"], r["host"]))
                 self._upgrade_animation_records()
         finally: source.close()
 
 
     def save_author_editor(self, body, return_mapping=False):
         from .web.links import normalize_links
-        label=str(body.get("name", "")).strip()
-        introduction=body.get("introduction", "")
-        if not label or len(label)>300 or not isinstance(introduction,str) or len(introduction)>100000:
+        label = str(body.get("name", "")).strip()
+        introduction = body.get("introduction", "")
+        if not label or len(label)>300 or not isinstance(introduction, str) or len(introduction)>100000:
             raise ValueError("发布者名称或介绍无效")
-        links=normalize_links(body.get("links",[]))
-        platforms=body.get("platforms",[])
-        if not isinstance(platforms,list) or len(platforms)>100: raise ValueError("活跃平台过多")
-        with self._lock,self.conn:
-            aid=body.get("id")
-            found=self.find_author(label)
-            if found and found[0]!=aid: raise ValueError("已有同名发布者，请直接编辑该发布者")
-            cover=body.get("cover_media_id")
+        links = normalize_links(body.get("links", []))
+        platforms = body.get("platforms", [])
+        if not isinstance(platforms, list) or len(platforms)>100:
+            raise ValueError("活跃平台过多")
+        with self._lock, self.conn:
+            aid = body.get("id")
+            found = self.find_author(label)
+            if found and found[0] != aid:
+                raise ValueError("已有同名发布者，请直接编辑该发布者")
+            cover = body.get("cover_media_id")
             if cover is not None:
-                candidate=self.get_media(cover)
-                if not candidate or candidate["media_type"] not in ("image", "animation"):raise ValueError("请选择有效图片或动图作为封面")
+                candidate = self.get_media(cover)
+                if not candidate or candidate["media_type"] not in ("image", "animation"):
+                    raise ValueError("请选择有效图片或动图作为封面")
             if aid:
-                if not self.get_author(aid):raise ValueError("发布者已删除")
-                self.conn.execute("UPDATE author SET name=?,name_key=?,introduction=?,cover_media_id=? WHERE id=?",(label,label.casefold(),introduction,cover,aid))
+                if not self.get_author(aid):
+                    raise ValueError("发布者已删除")
+                self.conn.execute("UPDATE author SET name=?,name_key=?,introduction=?,cover_media_id=? WHERE id=?", (label, label.casefold(), introduction, cover, aid))
             else:
-                aid=self.conn.execute("INSERT INTO author(name,name_key,introduction,cover_media_id,created_at) VALUES(?,?,?,?,?)",(label,label.casefold(),introduction,cover,self.now_iso())).lastrowid
-            self._put_links("author",aid,links)
-            self.conn.execute("DELETE FROM author_platform WHERE author_id=?",(aid,))
+                aid = self.conn.execute("INSERT INTO author(name,name_key,introduction,cover_media_id,created_at) VALUES(?,?,?,?,?)", (label, label.casefold(), introduction, cover, self.now_iso())).lastrowid
+            self._put_links("author", aid, links)
+            self.conn.execute("DELETE FROM author_platform WHERE author_id=?", (aid,))
             for platform in platforms:
-                if not isinstance(platform,str) or not platform.strip() or len(platform)>300:raise ValueError("平台名称无效")
-                platform=platform.strip()
-                self.conn.execute("INSERT OR IGNORE INTO platform(name,name_key) VALUES(?,?)",(platform,platform.casefold()))
-                pid=self.conn.execute("SELECT id FROM platform WHERE name_key=?",(platform.casefold(),)).fetchone()[0]
-                self.conn.execute("INSERT OR IGNORE INTO author_platform VALUES(?,?)",(aid,pid))
-            self._reserve_author_name(aid,label)
-            mapping=self._set_author_aliases(aid,body['aliases']) if 'aliases' in body else {}
-        return (aid,mapping) if return_mapping else aid
+                if not isinstance(platform, str) or not platform.strip() or len(platform)>300:
+                    raise ValueError("平台名称无效")
+                platform = platform.strip()
+                self.conn.execute("INSERT OR IGNORE INTO platform(name,name_key) VALUES(?,?)", (platform, platform.casefold()))
+                pid = self.conn.execute("SELECT id FROM platform WHERE name_key=?", (platform.casefold(),)).fetchone()[0]
+                self.conn.execute("INSERT OR IGNORE INTO author_platform VALUES(?,?)", (aid, pid))
+            self._reserve_author_name(aid, label)
+            mapping = self._set_author_aliases(aid, body['aliases']) if 'aliases' in body else {}
+        return (aid, mapping) if return_mapping else aid
 
 
     def merge_published_at(self, media_id, value, source_url):
-        value=normalize_published_at(value)
-        if not value: return
+        value = normalize_published_at(value)
+        if not value:
+            return
         with self._lock, self.conn:
             self.conn.execute("UPDATE media SET published_at=? WHERE id=? AND (published_at IS NULL OR published_at='') "
-                              "AND EXISTS(SELECT 1 FROM media_link WHERE media_id=media.id AND url=?)", (value,media_id,source_url))
+                              "AND EXISTS(SELECT 1 FROM media_link WHERE media_id=media.id AND url=?)", (value, media_id, source_url))
 
     def _occupied_import_name(self, taxonomy):
         for change in taxonomy:
@@ -3896,33 +4084,42 @@ class Database:
     def validate_editor_draft(self, items, taxonomy, *, review_import=False):
         """Validate an import before copying files; final save still validates transactionally."""
         from .web.links import normalize_links
-        if not isinstance(items,list) or not 1<=len(items)<=20000 or not isinstance(taxonomy,list) or len(taxonomy)>2000:
+        if not isinstance(items, list) or not 1 <= len(items) <= 20000 or not isinstance(taxonomy, list) or len(taxonomy)>2000:
             raise ValueError("编辑内容过多或为空")
-        def label(value,empty=False):
-            if not isinstance(value,str) or len(value)>300 or (not empty and not value.strip()):raise ValueError("名称无效")
+
+        def label(value, empty=False):
+            if not isinstance(value, str) or len(value)>300 or (not empty and not value.strip()):
+                raise ValueError("名称无效")
+
         for row in items:
             if 'published_at' in row:
                 normalize_published_at(row['published_at'])
             if 'source_context' in row:
                 from .web.source_context import normalize_source_context
                 normalize_source_context(row['source_context'])
-            for field,limit in (("alias",300),("original_name",300),("description",100000),("notes",100000)):
-                if field in row and (not isinstance(row[field],str) or len(row[field])>limit):raise ValueError("文字内容无效或过长")
-            if "links" in row:normalize_links(row["links"])
-            for field,getter in (("tags",self.get_tag),("authors",self.get_author)):
-                values=row.get(field,[])
-                if not isinstance(values,list) or len(values)>2000:raise ValueError("标记过多")
+            for field, limit in (("alias", 300), ("original_name", 300), ("description", 100000), ("notes", 100000)):
+                if field in row and (not isinstance(row[field], str) or len(row[field])>limit):
+                    raise ValueError("文字内容无效或过长")
+            if "links" in row:
+                normalize_links(row["links"])
+            for field, getter in (("tags", self.get_tag), ("authors", self.get_author)):
+                values = row.get(field, [])
+                if not isinstance(values, list) or len(values)>2000:
+                    raise ValueError("标记过多")
                 for value in values:
                     if type(value) is int:
-                        if getter(value) is None:raise ValueError("标记已删除，请重新进入编辑页")
-                    elif isinstance(value,dict):
+                        if getter(value) is None:
+                            raise ValueError("标记已删除，请重新进入编辑页")
+                    elif isinstance(value, dict):
                         label(value.get("name"))
-                        label(value.get("category_name",""),True)
-                        if field=="authors":
-                            normalize_links(value.get("links",[]))
-                            platforms=value.get("platforms",[])
-                            if not isinstance(platforms,list) or len(platforms)>100:raise ValueError("平台过多")
-                            for platform in platforms:label(platform)
+                        label(value.get("category_name", ""), True)
+                        if field == "authors":
+                            normalize_links(value.get("links", []))
+                            platforms = value.get("platforms", [])
+                            if not isinstance(platforms, list) or len(platforms)>100:
+                                raise ValueError("平台过多")
+                            for platform in platforms:
+                                label(platform)
                     else:raise ValueError("标记无效")
         with self._lock:
             try:
@@ -3937,7 +4134,7 @@ class Database:
                     return overlap
                 raise
             if review_import:
-                alias_drafts = {(tag["name"].strip(), tag.get("category_name", "").strip()):tag
+                alias_drafts = {(tag["name"].strip(), tag.get("category_name", "").strip()): tag
                                 for row in items for tag in row.get("tags", []) if isinstance(tag, dict) and "aliases" in tag}
                 for key, draft in alias_drafts.items():
                     # Another batch may have created this draft-only tag in the meantime.
@@ -3946,7 +4143,7 @@ class Database:
                     current = self.tag_editor_state(target)
                     if current and (set(current["aliases"]) != set(draft["aliases"]) or draft.get("merge_ids")):
                         return dict(kind="draft_tag", target=target, draft_names=[list(key)], other=target, current=current)
-                confirmed = {source for entry in [*taxonomy,*alias_drafts.values()] for source in entry.get("merge_ids", [])}
+                confirmed = {source for entry in [*taxonomy, *alias_drafts.values()] for source in entry.get("merge_ids", [])}
                 for source in mapping.keys() - confirmed:
                     current = self.tag_editor_state(source)
                     if not current:

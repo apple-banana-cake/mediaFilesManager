@@ -236,6 +236,12 @@ export function startTagReview(root,launch,{pageId,id,close,notice,onSaved}){
       const count=value.suggestions.length;
       $('state').textContent=count?'请审核整理建议':'整理完成';
       $('note').textContent=count?'改名、移动和合并会影响所有使用该标签的作品。':'所选范围没有需要修改的标签。';
+      const {input,cached,output,reasoning}=value.usage||{};
+      if(input!=null || output!=null){
+        log('总输入 '+(input??'未报告')+' · 缓存读取 '+(cached??'未报告')+' · 总输出 '+(output??'未报告')+' · 其中推理 '+(reasoning??'未报告'));
+        if(cached!=null && output!=null && cached<=input && input+output>0)
+          log('命中输入占全部 token '+(100*cached/(input+output)).toFixed(2)+'%');
+      }
       log('已完成校验，生成 '+count+' 条建议');
       panes.ready();
       reportReview(count?'待审核 '+count+' 条':'整理完成，未发现需要修改的标签',count);

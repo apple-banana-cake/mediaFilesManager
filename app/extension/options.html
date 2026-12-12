@@ -1,1 +1,15 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>媒体采集扩展状态</title><link rel="icon" href="icons/32.png"><link rel="stylesheet" href="options.css"><main><h1>媒体采集连接</h1><p>启动工具并打开工具网页后会自动发现并连接，无需设置地址或配对码。</p><p id="status" role="status">正在检查连接…</p><p id="address"></p><button id="retry" type="button">重新查找工具</button><p>连接后，在Pixiv单图作品页点击桌面浮球“获取图片”，或点击Chrome工具栏上的本扩展。结果进入编辑页，确认后才导入。</p></main><script src="options.js"></script></html>
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>媒体采集扩展状态</title>
+<link rel="icon" href="icons/32.png"><link rel="stylesheet" href="options.css">
+<script defer src="scrollbars.js"></script>
+<script defer src="desktop-pair.js"></script><script defer src="options.js"></script></head>
+<body><main><h1>媒体采集连接</h1>
+  <p id="status" role="status">正在检查连接…</p><p id="address"></p>
+  <button id="retry" type="button">重新检测两端</button>
+  <details id="desktop-pair"><summary>手动指定桌面端口</summary>
+    <form><label>桌面端口 <input name="port" type="number" min="1" max="65535" value="8766" required></label>
+      <button type="submit">请求连接</button></form>
+    <p id="pair-status" role="status"></p>
+  </details>
+  <p>两端都运行时，右键点击扩展图标，选「选择媒体和接收端」，在「采集到」切换目标。</p>
+</main></body></html>

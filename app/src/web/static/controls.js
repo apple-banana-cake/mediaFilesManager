@@ -284,14 +284,18 @@ function enhance(select) {
       optionCount = result.count;
       optionAt = result.optionAt;
       if (opening) active = result.selectedIndex;
+    } else {
+      const query = keyword.toLocaleLowerCase();
+      const options = [...select.options].filter(o => !o.disabled && (!query || o.text.toLocaleLowerCase().includes(query)));
+      optionCount = options.length;
+      optionAt = index => options[index];
+      if (opening) active = options.findIndex(option => option.selected);
+    }
+    if (scrollContent) {
       scrollContent.style.paddingTop = "";
       scrollContent.style.height = optionCount ? `${optionCount * optionHeight}px` : "";
       renderedStart = -1;
     } else {
-      const query = keyword.toLocaleLowerCase();
-      const options = [...select.options].filter(o => !o.disabled && o.text.toLocaleLowerCase().includes(query));
-      optionCount = options.length;
-      optionAt = index => options[index];
       renderOptions(list, 0, optionCount);
     }
     active = Math.max(0, Math.min(active, optionCount - 1));
@@ -306,7 +310,7 @@ function enhance(select) {
       item.id = `${listId}-${index}`;
       item.className = "select-option";
       item.setAttribute("role", "option");
-      item.setAttribute("aria-selected", String(scrollContent ? option.value === select.value : option.selected));
+      item.setAttribute("aria-selected", String(optionSources.has(select) ? option.value === select.value : option.selected));
       item.textContent = `${select.multiple ? option.selected ? "☑ " : "☐ " : ""}${option.text}`;
       if(option.dataset.categoryName!==undefined)applyCategoryColor(item,option.dataset.categoryName,option.dataset.categoryColor);
       if (scrollContent) {
@@ -357,9 +361,12 @@ function enhance(select) {
   function choose(index) {
     if (index < 0 || index >= optionCount) return;
     const option = optionAt(index);
-    if (select.multiple) option.selected = !option.selected;
+    if (select.multiple) {
+      active = index;
+      option.selected = !option.selected;
+    }
     else {
-      if (scrollContent) select.replaceChildren(option);
+      if (optionSources.has(select)) select.replaceChildren(option);
       select.value = option.value;
       close(true);
     }
@@ -368,7 +375,7 @@ function enhance(select) {
   }
   function open() {
     if (panel) return;
-    const scrollable = optionSources.has(select);
+    const scrollable = optionSources.has(select) || select.options.length > 100;
     panel = document.createElement("div");
     panel.className = "select-popup";
     if (scrollable || select.options.length > 8 || select.multiple) {
@@ -403,7 +410,6 @@ function enhance(select) {
     panel.addEventListener("keydown", keydown);
     dispose = popup(trigger, panel, close);
     trigger.setAttribute("aria-expanded", "true");
-    active = Math.max(0, [...select.options].indexOf(select.selectedOptions[0]));
     draw("", true);
     panel.querySelector("input")?.focus();
   }

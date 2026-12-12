@@ -1,7 +1,6 @@
 """A small native shortcut ball for the web app, not a desktop library UI."""
 import os
-from urllib.parse import urlsplit
-from .runtime import activate_desktop, open_browser
+from .runtime import open_browser
 from PySide6.QtCore import Qt, QTimer, QPoint, QSize
 from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import QWidget, QPushButton, QVBoxLayout, QToolTip
@@ -15,7 +14,10 @@ class FloatingBall(QWidget):
         self.show_window=show_window
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setWindowTitle("媒体管理器快捷功能")
+        mode = "桌面版" if show_window else "网页版"
+        self.enabled_key = "desktop_floating_enabled" if show_window else "floating_enabled"
+        self.position_key = "desktop_floating_position" if show_window else "floating_position"
+        self.setWindowTitle(mode + "媒体管理器快捷功能")
         self.anchor=None;self.moved=False
         self.layout=QVBoxLayout(self);self.layout.setContentsMargins(2,2,2,2);self.layout.setSpacing(0)
         self.ball = QPushButton()
@@ -23,15 +25,15 @@ class FloatingBall(QWidget):
         self.ball.setIcon(QIcon(str(APP_ICON)))
         self.ball.setIconSize(QSize(26, 26))
         self.ball.setStyleSheet("QPushButton{background:#123d36;border:1px solid #a3bfb5;border-radius:16px;padding:0}")
-        self.ball.setToolTip("左键获取当前作品，右键显示工具，拖动移动浮球")
-        self.ball.setAccessibleName("获取当前作品")
+        self.ball.setToolTip(mode + " · 左键获取当前作品，右键显示工具，拖动移动浮球")
+        self.ball.setAccessibleName("获取到" + mode)
         self.layout.addWidget(self.ball,0,Qt.AlignRight)
         self.ball.mousePressEvent=self.press;self.ball.mouseMoveEvent=self.drag;self.ball.mouseReleaseEvent=self.release
         self.setFixedSize(36,36)
         self.last_external_is_chrome=False
         area=QGuiApplication.primaryScreen().availableGeometry()
-        pos=settings.get("floating_position",[])
-        self.move(*(pos or [area.right()-80,area.center().y()]))
+        pos=settings.get(self.position_key,[])
+        self.move(*(pos or [area.right()-80,area.center().y() + (44 if show_window else 0)]))
         self.timer=QTimer(self);self.timer.timeout.connect(self.sync);self.timer.start(700);self.clamp();self.sync()
 
     def press(self,event):
@@ -52,7 +54,7 @@ class FloatingBall(QWidget):
         if event.button()!=Qt.LeftButton or self.anchor is None:return
         self.anchor=None
         if self.moved:
-            self.clamp();settings.set("floating_position",[self.x(),self.y()])
+            self.clamp();settings.set(self.position_key,[self.x(),self.y()])
         else:self.trigger("capture")
 
     def clamp(self):
@@ -88,14 +90,12 @@ class FloatingBall(QWidget):
 
     def sync(self):
         self.check_foreground()
-        self.setVisible(settings.get("floating_enabled",True))
+        self.setVisible(settings.get(self.enabled_key,True))
 
     def trigger(self,action):
         try:
             if action=="show" and self.show_window:
                 self.show_window()
-                return
-            if action=="show" and activate_desktop(self.service.library_id, urlsplit(self.url).port):
                 return
             if action.startswith("capture") and os.name=="nt" and not self.last_external_is_chrome:
                 raise ValueError("请先在 Chrome 中打开要获取的作品，并将该窗口置于前台")

@@ -1,6 +1,7 @@
 """Read provider SSE/NDJSON replies for the live tag review window."""
 import json
 from io import StringIO
+from .ai_cache import token_usage
 
 
 def final_activity(fmt, data, emit):
@@ -53,10 +54,11 @@ def packets(response, ndjson, limit):
             return
 
 
-def read_reply(response, fmt, emit, limit):
+def read_reply(response, fmt, emit, limit, counts=None):
     answer = StringIO()
     complete = truncated = False
     last_phase = None
+    usage = {}
 
     def show(kind, text):
         nonlocal last_phase
@@ -75,6 +77,17 @@ def read_reply(response, fmt, emit, limit):
                 detail = detail.get("message") or detail.get("code") or detail.get("type")
             raise ValueError("模型服务在生成途中返回错误" + (f"：{detail}" if detail else ""))
         kind = event.get("type")
+        if counts is not None:
+            # Usage packets are cumulative. Messages splits input and output across events.
+            report = event.get("response") if fmt=="responses" else event
+            if fmt=="anthropic" and kind=="message_start":
+                report = event.get("message")
+            if isinstance(report,dict):
+                field = "usageMetadata" if fmt=="gemini" else "usage"
+                if isinstance(report.get(field),dict):
+                    usage.setdefault(field,{}).update(report[field])
+                if fmt=="ollama" and report.get("done"):
+                    usage.update({k:report[k] for k in ("prompt_eval_count","eval_count") if k in report})
         if fmt == "responses":
             if kind == "response.output_text.delta":
                 show("output",event.get("delta"))
@@ -133,4 +146,6 @@ def read_reply(response, fmt, emit, limit):
                 show("tool",tool.get("function",{}).get("name"))
     if not complete or truncated:
         raise ValueError("模型输出未完整结束，未生成可保存的建议。请检查连接或模型输出长度。")
+    if counts is not None:
+        counts.update(token_usage(fmt, usage))
     return answer.getvalue()

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TESTS = ["test_authors.py", "test_config.py", "test_regressions.py", "test_group_folders.py",
+TESTS = ["test_mobile.py", "test_authors.py", "test_config.py", "test_regressions.py", "test_group_folders.py",
          "test_diagnostics.py", "test_media_storage.py", "test_lossy_storage.py", "test_storage_db.py", "test_storage_workflow.py",
          "test_author_import_features.py", "test_management_workflow.py",
          "test_ai.py", "test_web.py", "test_editor.py", "test_capture.py", "test_tag_aliases.py", "test_author_aliases.py", "test_connection.py",

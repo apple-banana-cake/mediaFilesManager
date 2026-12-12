@@ -21,6 +21,7 @@ class WebTests(unittest.TestCase):
     def test_guide_assets_and_step_images(self):
         from src.web.server import STATIC
         self.assertEqual(self.request("/scrollbars.css")[1], (paths.APP_DIR / "extension/scrollbars.css").read_bytes())
+        self.assertEqual(self.request("/scrollbars.js")[1], (paths.APP_DIR / "extension/scrollbars.js").read_bytes())
         for name in ("guide.html", "guide.css", "guide.js", "guide-content.js", "guide-images.js", "page-keys.js"):
             with self.subTest(asset=name):
                 self.assertEqual(self.request("/" + name, method="HEAD")[0], 200)
@@ -37,6 +38,103 @@ class WebTests(unittest.TestCase):
                     screenshot.load()
         for route in ("/guide-images/", "/guide-images/missing-1.webp", "/guide-images/../app.js"):
             self.assertEqual(self.request(route)[0], 404)
+
+    def test_cache_revalidation_only_for_static_files(self):
+        _, content, headers = self.request("/app.js")
+        etag = headers["ETag"]
+        self.assertTrue(content)
+        self.assertEqual(self.request("/app.js", headers={"If-None-Match": etag})[:2], (304, b""))
+        self.assertEqual(self.request("/app.js", headers={"If-None-Match": '"old"'})[1], content)
+        for route in ("/", "/connect-chrome", "/api/bootstrap"):
+            self.assertEqual(self.request(route)[2]["Cache-Control"], "no-store")
+
+    def test_peer_changes_refresh_the_library_but_storage_pages_do_not(self):
+        from src import settings
+        self.addCleanup(settings.save, dict(settings.load()))
+        mid = self.media("shared-revision")
+        peer = Database(self.db.path)
+        self.addCleanup(peer.close)
+        desktop = LibraryService(peer, runtime_mode="desktop")
+        self.addCleanup(desktop.close)
+        def revision():
+            return self.request("/api/tasks?summary=1", headers={"X-Library-Page": "web"})[1]["external_revision"]
+        initial = revision()
+        desktop.post("/api/settings", {"floating_enabled": False, "floating_position": [4, 8]})
+        self.assertEqual(revision(), initial)
+        desktop.post("/api/settings", {"theme": "light" if settings.get("theme") == "dark" else "dark"})
+        changed = revision()
+        self.assertGreater(changed, initial)
+        self.assertEqual(revision(), changed)
+        peer.mark_storage_checked("first", [(mid, peer.get_media(mid)["rel_path"])])
+        self.assertEqual(revision(), changed)
+        peer.add_tag("from desktop")
+        peer.mark_storage_checked("second", [(mid, peer.get_media(mid)["rel_path"])])
+        self.assertGreater(revision(), changed)
+        self.assertEqual(self.request("/api/bootstrap")[1]["tags"][0]["name"], "from desktop")
+
+    def test_task_poll_summary_and_single_result(self):
+        large = list(range(12000))
+        payload = dict(imported=large, duplicates=[1, 2], failed=[["example", "detail"]])
+        tid = self.service.submit("import", lambda *_: payload)["task_id"]
+        self.task(tid)
+        other = self.service.submit("similar", lambda *_: {"groups": [large]}, private=True)["task_id"]
+        self.task(other)
+        _, summary, _ = self.request("/api/tasks?summary=1")
+        self.assertLess(len(json.dumps(summary)), 1600)
+        newest, first = summary["items"]
+        self.assertFalse(newest["refresh_library"])
+        self.assertEqual(newest["group_count"], 1)
+        self.assertEqual(first["counts"], dict(imported=12000, duplicates=2, failed=1))
+        self.assertNotIn("result", first)
+        self.assertEqual(self.request("/api/tasks?id=expired")[1]["items"], [])
+        detail, = self.request("/api/tasks?id=" + tid)[1]["items"]
+        self.assertEqual(detail["result"], payload)
+        self.assertEqual(self.request("/api/tasks")[1]["items"][0]["result"]["groups"], [large])
+
+    def test_cancel_while_peer_holds_library_lock(self):
+        from src.library_lock import LibraryLock
+        path = self.db.path.with_suffix(".test.lock")
+        cleaned, ran = threading.Event(), threading.Event()
+        with LibraryLock(path), patch.object(self.service, "mutations", LibraryLock(path)):
+            with self.service.lock:
+                tid = self.service.submit("queued", lambda *_: ran.set())["task_id"]
+                self.service.tasks[tid]["on_cancel"] = cleaned.set
+            self.post("/api/task/cancel", {"id": tid})
+            self.assertTrue(cleaned.wait(2), "Cancellation waited for the other process")
+            task = self.task(tid)
+            self.assertEqual(task["status"], "cancelled")
+            self.assertFalse(task["refresh_library"])
+            self.assertFalse(ran.is_set())
+        self.assertNotIn("work", self.service.tasks[tid])
+        self.assertNotIn("on_cancel", self.service.tasks[tid])
+
+    def test_preview_shares_decode_and_retries_after_failure(self):
+        from concurrent.futures import ThreadPoolExecutor, Future
+        row = self.db.get_media(self.media("parallel-preview"))
+        for fail in (True, False):
+            waiting = threading.Event()
+            def decode(*args):
+                self.assertTrue(waiting.wait(4))
+                if fail:
+                    raise ValueError("bad frame")
+                return b"jpeg"
+
+            class Waiter(Future):
+                def result(self, *args, **kwargs):
+                    waiting.set()
+                    return super().result(*args, **kwargs)
+            with patch("src.web.server.Future", Waiter), patch.object(self.service, "preview_jpeg", side_effect=decode) as decoded:
+                with ThreadPoolExecutor(2) as pool:
+                    calls = [pool.submit(self.service.preview, row) for _ in range(2)]
+                    for call in calls:
+                        if fail:
+                            with self.assertRaises(FileNotFoundError):
+                                call.result(timeout=5)
+                        else:
+                            self.assertEqual(call.result(timeout=5), b"jpeg")
+                self.assertEqual(decoded.call_count, 1)
+                self.assertFalse(self.service.pending_previews)
+        self.assertEqual(self.service.preview_bytes, 4)
 
     def setUp(self):
         self.db = Database(paths.DATA_DIR / (self.id().split(".")[-1] + ".db"))
@@ -413,6 +511,39 @@ class WebTests(unittest.TestCase):
             self.assertEqual(self.request(route, b"x")[0], 400)
         self.post("/api/upload/discard", {"upload_id": uid})
 
+    def test_compact_storage_http_download_and_no_second_generation(self):
+        from src import importer, settings
+        Image.init()
+        if "AVIF" not in Image.SAVE:
+            self.skipTest("Pillow lacks AVIF")
+        self.addCleanup(settings.save, dict(settings.load()))
+        src = paths.DATA_DIR / "compact-check.jpg"
+        Image.effect_noise((550, 360), 50).convert("RGB").save(src, quality=100)
+        mid = importer._import_one(self.db, src, "", "copy")["media_id"]
+        policy = {"media_encoding":"compact", "media_quality":"balanced", "encoding_confirmed":True}
+        self.assertEqual(self.request("/api/settings", policy)[0], 400)
+        self.post("/api/settings", {**policy, "lossy_confirmed":True})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.service.storage.snapshot()["lossy_converted"] == 1:
+                break
+            time.sleep(.03)
+        code, data, headers = self.request(f"/media/{mid}?download=1")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Content-Type"], "image/avif")
+        self.assertIn("compact-check.avif", headers["Content-Disposition"])
+        with Image.open(io.BytesIO(data)) as decoded:
+            self.assertEqual(decoded.format, "AVIF")
+        self.assertEqual(self.request(f"/media/{mid}", headers={"Range":"bytes=1-19"})[:2], (206,data[1:20]))
+        self.assertEqual(self.request(f"/preview/{mid}")[0], 200)
+        self.post("/api/settings", {**policy, "media_quality":"small", "lossy_confirmed":True})
+        self.post("/api/storage/retry", {})
+        deadline = time.monotonic() + 5
+        while self.service.storage.snapshot()["phase"] != "done":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.03)
+        self.assertEqual(self.request(f"/media/{mid}")[1], data)
+
     def test_confirmed_lossy_storage_download_range_export_and_duplicate(self):
         from src import settings
         self.addCleanup(settings.save, dict(settings.load()))
@@ -457,6 +588,13 @@ class WebTests(unittest.TestCase):
         self.post("/api/settings", {"media_lossy_enabled": False})
         self.assertEqual(self.request(url)[1], stored)
         self.assertFalse(self.service.uploads)
+
+    def test_web_server_rejects_desktop_playback_requests(self):
+        mid = self.media("web-only")
+        with patch.object(self.service.inline_playback, "segment") as convert:
+            status, _, _ = self.request("/api/playback", dict(source=f"/media/{mid}", start=0))
+            self.assertEqual(status, 403)
+            convert.assert_not_called()
 
     def test_ranges_head_and_thumbnail_cache(self):
         mid = self.media()

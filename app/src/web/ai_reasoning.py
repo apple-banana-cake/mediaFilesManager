@@ -106,6 +106,8 @@ def request_fields(profile):
     if fmt == "responses":
         return {"reasoning": {"effort": level}}
     if fmt == "chat":
+        if profile.get("effort_mode") == "deepseek" and level == "none":
+            return {"thinking": {"type": "disabled"}}
         return {"reasoning_effort": level}
     if fmt == "anthropic":
         fields = {"output_config": {"effort": level}}
@@ -113,7 +115,7 @@ def request_fields(profile):
             fields["thinking"] = {"type": "adaptive"}
         return fields
     if fmt == "gemini":
-        config = ({"thinkingBudget": {"low": 1024, "medium": 4096, "high": 8192}[level]}
+        config = ({"thinkingBudget": {"none": 0, "minimal": 128, "low": 1024, "medium": 4096, "high": 8192}[level]}
                   if profile["effort_mode"] == "budget" else {"thinkingLevel": level.upper()})
         return {"generationConfig": {"thinkingConfig": config}}
     return {"think": {"@on": True, "@off": False}.get(level, level)}

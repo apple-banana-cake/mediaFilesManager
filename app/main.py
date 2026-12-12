@@ -18,23 +18,10 @@ def _existing_service(port):
         return {}
 
 
-def _lock_library(handle):
-    handle.seek(0)
-    try:
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except (PermissionError, BlockingIOError):
-        return False
-
-
 def main() -> int:
     import argparse
     from src import paths
+    from src.library_lock import try_lock
     from src.web.server import BUILD_ID
 
     for stream in (sys.stdout, sys.stderr):
@@ -50,25 +37,31 @@ def main() -> int:
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--no-browser", action="store_true", help="仅启动服务")
     display.add_argument("--desktop", action="store_true", help="以独立桌面窗口打开媒体库")
-    parser.add_argument("--port", type=int, default=8765, help="端口；默认8765，0为自动选择")
+    parser.add_argument("--port", type=int, help="网页版默认8765，桌面版默认8766，0为自动选择")
     parser.add_argument("--demo", action="store_true", help="使用临时合成媒体预览，不访问真实媒体库")
     args = parser.parse_args()
+    args.mode = "desktop" if args.desktop else "web"
+    if args.port is None:
+        args.port = 8766 if args.desktop else 8765
     if args.demo:
         return _serve(args, None)
     paths.DATA_DIR.mkdir(parents=True, exist_ok=True)
     # The first byte is the process lock. The remainder publishes its active port.
-    marker = paths.DATA_DIR / (".service-" + BUILD_ID)
+    marker = paths.DATA_DIR / (".service-" + args.mode)
     with marker.open("a+b", buffering=0) as handle:
         deadline = time.monotonic() + 20
-        while not _lock_library(handle):
+        while not try_lock(handle):
             handle.seek(1)
             raw = handle.read(12).strip()
             if raw.isdigit():
                 port = int(raw)
                 health = _existing_service(port)
                 if (health.get("build") == BUILD_ID and health.get("library_id") == paths.library_id(paths.DB_PATH)
-                        and health.get("demo") is False and health.get("bridge_protocol") == 2):
+                        and health.get("runtime_mode") == args.mode and health.get("demo") is False and health.get("bridge_protocol") == 2):
                     return _open_existing(args, port, health["library_id"])
+                if (health.get("runtime_mode") == args.mode and health.get("build") != BUILD_ID
+                        and health.get("library_id") == paths.library_id(paths.DB_PATH)):
+                    raise RuntimeError("请先退出现有的同类型旧版服务，再打开更新后的工具")
             if time.monotonic() >= deadline:
                 raise RuntimeError("媒体库的服务正在启动或退出，请稍后重试")
             time.sleep(.1)
@@ -80,36 +73,18 @@ def _open_existing(args, port, library_id):
     from src.runtime import activate_desktop, open_browser
     url = f"http://127.0.0.1:{port}/"
     if args.desktop:
-        if not activate_desktop(library_id, port):
-            _run_windows(url, library_id, args, None, None)
+        deadline = time.monotonic() + 12
+        while not activate_desktop(library_id, port):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("桌面窗口尚未就绪，请稍后重试")
+            time.sleep(.1)
     elif not args.no_browser:
         open_browser(url)
     return 0
 
 
-def _watch_service(port, library_id, stop):
-    """An attached window follows its service, including a server on a custom port."""
-    import http.client
-    import json
-    while not stop.wait(1):
-        client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        try:
-            client.request("GET", "/api/health")
-            response = client.getresponse()
-            if response.status == 200 and json.loads(response.read()).get("library_id") != library_id:
-                return
-        except ConnectionRefusedError:
-            return
-        except (OSError, http.client.HTTPException, ValueError):
-            continue
-        finally:
-            client.close()
-
-
 def _run_windows(url, library_id, args, service, worker):
     import signal
-    import threading
-    from urllib.parse import urlsplit
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
@@ -128,25 +103,16 @@ def _run_windows(url, library_id, args, service, worker):
     app.setQuitOnLastWindowClosed(False)
     window = ball = None
     timer = QTimer()
-    stop = threading.Event()
     try:
         if args.desktop:
             def busy():
                 with service.lock:
                     return any(task["status"] in ("queued", "running") for task in service.tasks.values())
-            try:
-                window = DesktopWindow(url, library_id, demo=args.demo, busy=busy if service else None)
-            except RuntimeError:
-                from src.runtime import activate_desktop
-                if not service and activate_desktop(library_id, urlsplit(url).port):
-                    return
-                raise
+            window = DesktopWindow(url, library_id, demo=args.demo, busy=busy, service=service)
             window.finished.connect(app.quit)
             window.show()
         if service and os.name == "nt" and not args.no_floating and not args.demo:
             ball = FloatingBall(service, url, show_window=window.present if window else None)
-        if worker is None:
-            worker = threading.Thread(target=_watch_service, args=(urlsplit(url).port, library_id, stop), daemon=True)
         worker.start()
         timer.timeout.connect(lambda: None if worker.is_alive() else app.exit(0))
         timer.start(250)
@@ -156,7 +122,6 @@ def _run_windows(url, library_id, args, service, worker):
         finally:
             signal.signal(signal.SIGINT, previous)
     finally:
-        stop.set()
         timer.stop()
         if window:
             window.dispose()
@@ -175,9 +140,9 @@ def _serve(args, marker):
         if existing.get("application") == "media-files-manager":
             same_build = existing.get("bridge_protocol") == 2 and existing.get("build") == BUILD_ID
             same_library = existing.get("library_id") == paths.library_id(paths.DB_PATH)
-            if same_build and same_library and existing.get("demo") is False:
+            if same_build and same_library and existing.get("demo") is False and existing.get("runtime_mode") == args.mode:
                 return _open_existing(args, args.port, existing["library_id"])
-            reason = "检测到其他媒体库或演示服务" if same_build else "检测到旧版本服务"
+            reason = "所选端口已由另一个媒体管理器服务使用" if same_build else "检测到旧版本服务"
             if sys.stdout:
                 print(f"{reason}，原页面会保留，本次将在新地址打开当前媒体库。", flush=True)
             args.port = 0
@@ -192,11 +157,16 @@ def _serve(args, marker):
         print(f"无法启用子进程联动退出：{exc}。请使用Ctrl+C或设置中的退出服务。",file=sys.stderr,flush=True)
     paths.ensure_dirs()
     from src.diagnostics import DiagnosticLog
-    diagnostics = DiagnosticLog()
+    from src.library_lock import LibraryLock
+    mutations = LibraryLock(paths.DATA_DIR / ".library-write.lock")
+    diagnostics = DiagnosticLog(paths.DATA_DIR / "logs" / "desktop" if args.desktop else None)
     diagnostics.event("application.start",version=BUILD_ID)
     try:
-        database = Database()
-        service = LibraryService(database, diagnostics)
+        with mutations:
+            peer_mode = "web" if args.desktop else "desktop"
+            peer = LibraryLock(paths.DATA_DIR / (".service-" + peer_mode))
+            database = Database(recovery_guard=peer)
+        service = LibraryService(database, diagnostics, runtime_mode=args.mode, mutations=mutations)
     except Exception as exc:
         import traceback
         diagnostics.event("application.failed", "ERROR",error_type=type(exc).__name__,trace=traceback.format_exc())
@@ -206,7 +176,15 @@ def _serve(args, marker):
     server = None
     worker = None
     try:
-        server = LocalServer(("127.0.0.1", args.port), service)
+        try:
+            server = LocalServer(("127.0.0.1", args.port), service)
+        except OSError as exc:
+            import errno
+            occupied = exc.errno in (errno.EADDRINUSE, 10048) or getattr(exc, "winerror", None) == 10013
+            if not args.port or not occupied:
+                raise
+            server = LocalServer(("127.0.0.1", 0), service)
+        server.advertise_port()
         if marker is not None:
             marker.seek(1)
             marker.write(str(server.server_port).encode("ascii"))

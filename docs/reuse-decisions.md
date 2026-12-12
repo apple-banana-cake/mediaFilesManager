@@ -15,7 +15,7 @@
 | 主题选择与分类输入 | [WAI-ARIA Combobox](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/)、[原生 select 样式限制](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/select)、浏览器 Popover API | 继续使用原生 select 作为数据源，独立小模块显示主题弹层并处理键盘及可访问名称；分类输入允许自由文本与已有项查找，无新增依赖。使用原生系统弹层无法稳定统一跨平台主题，因此不只给闭合按钮加样式 |
 | 内容指纹 | [Python hashlib](https://docs.python.org/3/library/hashlib.html)、原有 imagehash | 精确重复使用完整 SHA256 与索引；pHash 继续用于人工相似判断，不替代精确内容比较 |
 | 原件无损压缩 | [Windows 文件压缩控制码](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_set_compression)、标准库 ctypes / zlib | NTFS 处理按需读取；保持原路径和可寻址字节流，避免应用维护压缩包、解包缓存和两份文件间的崩溃恢复。zlib 只用于小样本估算收益。其他文件系统保持普通存储。 |
-| 原件有损压缩 | 已有 Pillow、ffmpeg、ffprobe 和存储整理线程 | 保持媒体格式、分辨率与读取路径，用同格式临时文件验证结果后替换。不同于导出转换，存储处理需要单独确认、持久标记及中断恢复。 |
+| 原件重编码 | 已有 Pillow、ffmpeg、ffprobe 和存储整理线程 | 旧版授权只覆盖同格式处理。可选 WebP 无损、AVIF 和 AV1 复用同一套预估与编码、校验、持久标记及中断恢复。像素查重与相似项比较分开，避免把相似画面判为重复文件。 |
 | 诊断日志 | [RotatingFileHandler](https://docs.python.org/3/library/logging.handlers.html#rotatingfilehandler)、标准库queue/threading | 复用标准库轮转文件和有界后台队列，结构化计数串联扩展到保存，无第三方遥测或新依赖；错误不记录凭据/正文，设置页提供查看清除 |
 
 本轮未新增依赖。恢复信息、导入映射与任务状态属于项目业务；底层系统交互、线程、进程、撤销栈和安全写入均使用现有实现。

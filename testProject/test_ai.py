@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -64,7 +65,7 @@ class APIFormats(unittest.TestCase):
         p2, other, _ = ai_api.tagging_input(dict(base, title="另一件", current=["临时"], common=base["common"][::-1]))
         self.assertEqual(p1,p2)
         by_name = {name:number for number,name,_ in rows}
-        self.assertEqual(item["current"],[by_name["长椅"],["新词",""]])
+        self.assertEqual(item["current"],[by_name["长椅"],[by_name["新词"],"新词",""]])
         self.assertNotEqual(item,other)
         self.assertNotIn("临时",p1.split("Library data:\n")[1])
         self.assertEqual(p1.count("海 鸥"),1)
@@ -75,6 +76,86 @@ class APIFormats(unittest.TestCase):
         with patch.object(ai_api,"generate",return_value=json.dumps(result)):
             rows=ai_api.suggest({},base,None)
         self.assertEqual([(r["name"],r["category"]) for r in rows],[("海 鸥","鸟类"),("蓝天","general")])
+
+    def test_compact_work_changes_restore_labels_and_reject_invalid_references(self):
+        data=dict(common=["bicycle","自行车"],vocabulary=["bicycle","自行车","海鸥"],
+                  tag_categories={"bicycle":"车","自行车":"车","海鸥":"鸟类"},
+                  current=["bicycle","自行车","燕子","seagull"],current_categories={"燕子":"","seagull":""},
+                  categories=["鸟类","车"])
+        _,_,rows=ai_api.tagging_input(data)
+        ids={name:i for i,name,_ in rows}
+        reply=dict(suggestions=[["remove",ids["bicycle"],ids["自行车"],"同义"],
+                                ["remove",ids["自行车"],999,"错误引用"],
+                                ["add","沿海骑行","情境","海边骑车"],
+                                ["alias",ids["seagull"],ids["海鸥"],"中英同义"],
+                                ["add",False,"主题","无效编号"]],
+                   classifications=[["鸟类",[ids["燕子"],ids["seagull"],999,False],"鸟名"]])
+        with patch.object(ai_api,"generate",return_value=json.dumps(reply)):
+            found=ai_api.suggest({},data,None)
+        self.assertEqual([(s["action"],s["name"],s["target"]) for s in found],
+                         [("remove","bicycle","自行车"),("add","沿海骑行",""),
+                          ("alias","seagull","海鸥"),("move","燕子","")])
+
+    def test_compact_text_classification_matches_literal_names(self):
+        names=[f"长名称_{i}" for i in range(100)]
+        data=dict(mode="tags_only", current=names, current_categories=dict.fromkeys(names,""), categories=["事物"])
+        old=dict(classifications=[dict(names=names,category="事物",reason="作品名称")])
+        new=dict(classifications=[["事物",[*range(1,101),1,0,101,True],"作品名称"]])
+        with patch.object(ai_api,"generate",side_effect=[json.dumps(r) for r in (old,new)]) as send:
+            expected=ai_api.suggest({},data,None)
+            actual=ai_api.suggest({},dict(data,title="另一件"),None)
+        self.assertEqual(len(actual),100)
+        self.assertEqual(expected,actual)
+        self.assertEqual(send.call_args_list[0].kwargs["prefix"],send.call_args_list[1].kwargs["prefix"])
+        self.assertLess(len(json.dumps(new,ensure_ascii=False)),len(json.dumps(old,ensure_ascii=False)))
+
+    def test_organization_compact_groups_and_reference_boundaries(self):
+        tags={i:dict(name=f"词{i}",category_name="",aliases=[]) for i in range(1,7)}
+        answer={"suggestions":[["move",[1,2,1,6,True],"花卉","花名"],["merge",[3,6],6,"同义"],
+                               ["rename",4,"BLUE SKY","统一拼写"],["split",5,[["黄花","花卉"],["春天","季节"]],"独立检索"]]}
+        with patch.object(ai_api,"generate",return_value=json.dumps(answer)) as send:
+            result=ai_api.organize_tags({},tags,["季节","花卉"],source_ids=range(1,6))
+        self.assertEqual([(p["id"],p["action"]) for p in result],[(1,"move"),(2,"move"),(3,"merge"),(4,"rename"),(5,"split")])
+        self.assertEqual(result[2]["target_id"],6)
+        self.assertEqual(result[3]["name"],"blue_sky")
+        self.assertEqual(result[4]["parts"][1],dict(name="春天",category="季节"))
+        self.assertEqual(json.loads(send.call_args.args[1].split("Input data:\n")[1])["reference_tags"],[[6,"词6"]])
+
+    def test_direct_provider_cache_and_economy_controls(self):
+        catalogs=ai_api.ModelCatalogs()
+        p=dict(format="responses",model="gpt-5.6",base="https://api.openai.com/v1",key="")
+        reply={"output":[{"content":[{"type":"output_text","text":"ok"}]}]}
+        with patch.object(ai_api,"request",return_value=reply) as request:
+            ai_api.generate({**p,**catalogs.economical_effort(p)},"work",b"jpeg",prefix="stable")
+            body=request.call_args.args[2]
+            self.assertEqual(body["reasoning"],{"effort":"none"})
+            self.assertEqual(body["prompt_cache_options"],{"mode":"explicit"})
+            self.assertIn("prompt_cache_breakpoint",body["input"][0]["content"][0])
+            self.assertNotIn("prompt_cache_breakpoint",json.dumps(body["input"][1]))
+            for title in ("first","second"):
+                ai_api.generate(dict(p,model="gpt-5.2"),title,prefix="stable")
+            keys=[c.args[2]["prompt_cache_key"] for c in request.call_args_list[1:]]
+            self.assertEqual(keys[0],keys[1])
+            custom=dict(p,base="https://gateway.example.test")
+            self.assertEqual(catalogs.economical_effort(custom),{})
+            ai_api.generate(custom,"work",prefix="stable")
+            self.assertNotIn("prompt_cache",json.dumps(request.call_args.args[2]))
+            deep=dict(p,model="deepseek-v4-pro",base="https://api.deepseek.com")
+            request.side_effect=[ai_api.ResponsesUnavailable("unsupported",404),{"choices":[{"message":{"content":"ok"}}]}]
+            ai_api.generate({**deep,**catalogs.economical_effort(deep)},"work",prefix="stable")
+            self.assertEqual(request.call_args.args[2]["thinking"],{"type":"disabled"})
+            self.assertNotIn("reasoning_effort",request.call_args.args[2])
+
+    def test_economy_uses_minimum_gemini_budget_and_respects_manual_low(self):
+        catalogs=ai_api.ModelCatalogs()
+        for variant, budget in (("pro",128),("flash",0),("flash-lite",0)):
+            with self.subTest(variant=variant):
+                p=dict(format="gemini",model="gemini-2.5-"+variant,base="https://generativelanguage.googleapis.com/v1beta",key="")
+                def budget_for(options):
+                    fields=ai_api.ai_reasoning.request_fields({**p,**options})
+                    return fields["generationConfig"]["thinkingConfig"]["thinkingBudget"]
+                self.assertEqual(budget_for(catalogs.economical_effort(p)),budget)
+                self.assertEqual(budget_for(dict(effort_mode="budget",effort="low")),1024)
 
     def test_model_reads_shared_text_before_work_in_each_format(self):
         replies = dict(chat={"choices":[{"message":{"content":"ok"}}]},
@@ -138,7 +219,6 @@ class APIFormats(unittest.TestCase):
             self.assertEqual(blocks,[blocks[0]]*3)
 
     def test_live_review_provider_events_and_incomplete_streams(self):
-        from email.message import Message
         samples = {
             "responses": [
                 {"type":"response.reasoning_summary_text.delta","delta":"摘要"},
@@ -183,6 +263,38 @@ class APIFormats(unittest.TestCase):
                 transport.return_value=reply(events[:-1])
                 with self.assertRaisesRegex(ValueError,"完整"):
                     ai_api.generate(profile,"整理")
+
+    def test_request_stream_usage_only_from_supported_chat_endpoints(self):
+        for host in ("api.openai.com","api.deepseek.com","custom.example.test"):
+            with self.subTest(host=host), patch.object(ai_api,"build_opener") as opener:
+                profile=dict(format="chat",model="demo",base="https://"+host,key="",activity=lambda *_:None)
+                response=io.BytesIO(b'{}')
+                response.headers=Message()
+                transport=opener.return_value.open
+                transport.return_value=response
+                ai_api.request(profile,"chat/completions",{"model":"demo"})
+                options=json.loads(transport.call_args.args[0].data).get("stream_options")
+                self.assertEqual(options,None if host=="custom.example.test" else {"include_usage":True})
+
+    def test_streamed_usage_takes_final_cumulative_values(self):
+        samples={
+            "chat":[{"choices":[{"finish_reason":"stop"}]},
+                    {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_cache_hit_tokens":6}}],
+            "responses":[{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":4,
+                          "input_tokens_details":{"cached_tokens":6}}}}],
+            "anthropic":[{"type":"message_start","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":6,"output_tokens":1}}},
+                         {"type":"message_delta","usage":{"output_tokens":4}},{"type":"message_stop"}],
+            "gemini":[{"usageMetadata":{"candidatesTokenCount":1}},{"candidates":[{"finishReason":"STOP"}],
+                       "usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":6,"candidatesTokenCount":3,"thoughtsTokenCount":1}}],
+            "ollama":[{"done":True,"prompt_eval_count":10,"eval_count":4}]
+        }
+        for fmt, events in samples.items():
+            with self.subTest(fmt=fmt):
+                counts={}
+                wire="".join(("" if fmt=="ollama" else "data: ")+json.dumps(e)+"\n\n" for e in events)
+                ai_api.ai_stream.read_reply(io.BytesIO(wire.encode()),fmt,lambda *_:None,10000,counts)
+                self.assertEqual((counts["input"],counts["output"]),(10,4))
+                self.assertEqual(counts.get("cached"),None if fmt=="ollama" else 6)
 
     def test_review_falls_back_when_service_explicitly_rejects_streaming(self):
         seen=[]
@@ -611,7 +723,7 @@ class APIFormats(unittest.TestCase):
                         dict(id=2,action="delete",reason="无效操作")])
         with patch.object(ai_api,"generate",return_value=json.dumps(dict(suggestions=changes))) as model:
             result=ai_api.organize_tags({},tags,["一般"])
-        self.assertIn(ai_api.NAMING_RULES,model.call_args.args[1])
+        self.assertIn(ai_api.NAMING_RULES,model.call_args.kwargs["prefix"])
         self.assertIsNone(model.call_args.args[2])
         self.assertEqual([(p["id"],p["action"],p.get("name") or p["category"]) for p in result],
                          [(2,"rename","blue_sky"),(3,"move","一般")])

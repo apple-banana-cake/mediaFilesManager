@@ -1,30 +1,4 @@
-if (navigator.userAgent.includes('MediaFilesManagerDesktop')) {
-  document.addEventListener('error', event => {
-    const media = event.target;
-    if (!(media instanceof HTMLMediaElement) || !media.controls || !media.currentSrc || !media.isConnected) return;
-    if (![MediaError.MEDIA_ERR_DECODE, MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED].includes(media.error?.code)) return;
-    const url = new URL(media.currentSrc);
-    if (url.origin !== location.origin || !/^\/(media|staged)\//.test(url.pathname)) return;
-    if (media.nextElementSibling?.matches('[data-desktop-player]')) return;
-    url.hash = 'desktop-player';
-    const link = document.createElement('a');
-    link.href = url.href;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.className = 'button';
-    link.dataset.desktopPlayer = '';
-    link.textContent = '用桌面播放器打开';
-    media.hidden = true;
-    media.after(link);
-    const options = media.parentElement.nextElementSibling;
-    if (options?.classList.contains('playback-options')) options.hidden = true;
-    media.addEventListener('loadedmetadata', () => {
-      link.remove();
-      media.hidden = false;
-      if (options?.classList.contains('playback-options')) options.hidden = false;
-    }, {once:true});
-  }, true);
-}
+import {recoverPlayback} from '/desktop-playback.js';
 
 export function playbackKind(row) {
   if (row.media_type !== 'animation') return row.media_type;
@@ -141,12 +115,12 @@ export function observeRecommendedMedia(root, source, prefs, fail) {
     }
     if (!player.hasAttribute('src')) player.src = '/media/' + source.id;
     if (resume) player.play().catch(error => {
-      if (request !== revision || error.name === 'AbortError') return;
+      if (request !== revision || error.name === 'AbortError' || recoverPlayback(player, error)) return;
       if (error.name !== 'NotAllowedError') { fail(error); return; }
       if (player.tagName !== 'VIDEO' || player.muted) return;
       player.muted = true;
       player.play().catch(retryError => {
-        if (request === revision && !['AbortError','NotAllowedError'].includes(retryError.name)) fail(retryError);
+        if (request === revision && !['AbortError','NotAllowedError'].includes(retryError.name) && !recoverPlayback(player, retryError)) fail(retryError);
       });
     });
   });

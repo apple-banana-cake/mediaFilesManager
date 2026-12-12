@@ -18,6 +18,17 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
   let walkPage=null, walkPath=[], walkKey='';
   const rounds=new Map();
   const lastModes=new Map();
+  // The top bar can wrap when an import or review is waiting.
+  const topbar=document.querySelector('.topbar');
+  const barSize=new ResizeObserver(()=>{
+    host.style.setProperty('--roam-top', topbar.offsetHeight+'px');
+  });
+  function jumpToGallery(){
+    const heading=host.querySelector('#rv-gallery-title');
+    if(!heading)return;
+    heading.focus({preventScroll:true});
+    heading.scrollIntoView({block:'start'});
+  }
   const modeState=(spec,number)=>JSON.stringify([spec,number]);
   const previewViewport=new IntersectionObserver(entries=>{
     if(entries.some(entry=>!entry.isIntersecting && entry.target.contains(preview)))stopPreview();
@@ -99,6 +110,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     box.insertAdjacentHTML('beforeend','<span class="rv-preview-error">预览不可用</span>');
   },true);
   function leave() {
+    barSize.disconnect();
     const position=feed?.bookmark()||window.scrollY;
     releaseGrid();
     if(!activeKey)return;
@@ -144,7 +156,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     const footer=host.querySelector('.rv-footer');
     footer.hidden=false;
     const adjustable=['gallery','compact'].includes(mode);
-    const bar=`<div class="rv-resultbar"><span>${total} 件作品${scopeTopic?' · '+esc(scopeTopic.name):''}</span>${adjustable?view.density(mode,density()):''}</div>`;
+    const bar=`<div class="rv-resultbar"><span role="status">${total.toLocaleString()} 件作品${scopeTopic?' · '+esc(scopeTopic.name):''}</span>${adjustable?view.density(mode,density()):''}</div>`;
     if(!items.length){
       const filtered=!!(state.q||state.fav||state.tag||state.type||state.month);
       area.innerHTML=bar+(mode==='time'?view.timeline(result):'')+(scopeTopic&&!filtered?'<div class="rv-empty"><h3>这个主题还没有作品</h3><button class="button" data-rdirectory>返回主题目录</button></div>':empty(filtered));
@@ -193,6 +205,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     state={...spec}; page=number;
     const mode=overviewPage?'gallery':state.mode;
     activeMode=mode;activeKey=key;
+    barSize.observe(topbar);
     lastModes.set(mode,[state,page]);
     entries=topicList(meta());
     scopeTopic=entries.find(t=>t.key===state.scope);
@@ -224,7 +237,8 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
           }
         }
         shelves=overview;
-        area.innerHTML=view.home(overview,position)+`<section class="rv-home-gallery" aria-labelledby="rv-gallery-title"><h2 id="rv-gallery-title">沉浸画廊</h2>${view.filters({...state,mode:'gallery'},meta(),entries,scopeTopic)}<div id="rv-items" aria-busy="true"></div></section>`;
+        area.innerHTML=view.home(overview,position)+`<section class="rv-home-gallery" aria-labelledby="rv-gallery-title"><h2 id="rv-gallery-title" tabindex="-1">沉浸画廊</h2>${view.filters({...state,mode:'gallery'},meta(),entries,scopeTopic)}<div id="rv-items" aria-busy="true"></div></section>`;
+        host.querySelector('[data-rjump]').hidden=false;
         releasePosters=upgradeRoamingPosters(area,reportRoamFailure);
       }
       if(directory){
@@ -310,7 +324,9 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
   }
   async function click(node){
     const d=node.dataset;
-    if(d.rmode){if(d.rmode===activeMode || (d.rmode==='home'&&activeMode==='gallery'))return;focusAfter='[data-rmode="'+d.rmode+'"]';await openMode(d.rmode);return;}
+    if('rjump' in d){jumpToGallery();return;}
+    if(d.rmode==='home' && activeMode==='gallery'){window.scrollTo(0,0);return;}
+    if(d.rmode){if(d.rmode===activeMode)return;focusAfter='[data-rmode="'+d.rmode+'"]';await openMode(d.rmode);return;}
     if('rstart' in d){await startWalk();return;}
     if(d.rtopic){go({mode:'themes',scope:d.rtopic});return;}
     if('rdirectory' in d){const from=lastDirectory||[{mode:'themes'},0];focusAfter=state.scope?'[data-rtopic="'+CSS.escape(state.scope)+'"]':null;go(...from);return;}
@@ -419,6 +435,14 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
   });
   return {
     leave,render,syncFavorite,
+    focusSearch(){
+      const gallery=host.querySelector('.rv-home-gallery');
+      const scope=gallery && gallery.getBoundingClientRect().top<innerHeight/2 ? gallery : host;
+      const input=scope.querySelector('[data-rsearch] input');
+      if(!input)return;
+      input.focus({preventScroll:true});
+      input.scrollIntoView({block:'nearest'});
+    },
     refreshMembership(){
       if(activeKey&&(state.fav||state.scope||activeMode==='gallery')){
         const trigger=document.activeElement?.closest('[data-rindex],[data-rshelf]');
@@ -427,7 +451,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
       }
     },
     showResume(position){
-      if(activeMode==='gallery'&&position&&!host.querySelector('[data-rresume]'))host.querySelector('.rv-intro')?.insertAdjacentHTML('beforeend','<button class="button" data-rresume>继续浏览</button>');
+      if(activeMode==='gallery'&&position&&!host.querySelector('[data-rresume]'))host.querySelector('.rv-intro')?.insertAdjacentHTML('beforeend',`<button class="button" data-rresume>${icon('recent')}继续浏览</button>`);
     },
     async resumePending(){
       if(!pendingResume)return;
@@ -435,7 +459,11 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
       if(saved.origin===location.hash){
         if(feed && saved.galleryMark)feed.restore(saved.galleryMark);
         else window.scrollTo(0,saved.originScroll||0);
-        await read(saved,(saved.origin.startsWith('#browse')&&document.querySelector('[data-action=roam-read-current]'))||host.querySelector('[data-rindex="'+(feed?(saved.page||0)*PAGE+saved.index:saved.index)+'"]')||host.querySelector('[data-rmode]'));
+        const index=feed?(saved.page||0)*PAGE+saved.index:saved.index;
+        const opener=host.hidden
+          ? document.querySelector('#media-grid [data-open="'+saved.ids[saved.index]+'"]') || document.querySelector('#search')
+          : host.querySelector('[data-rindex="'+index+'"]') || host.querySelector('[data-rmode]');
+        await read(saved,opener);
       }
     },
   };

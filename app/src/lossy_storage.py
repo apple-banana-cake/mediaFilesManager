@@ -165,14 +165,14 @@ def _probe(tool, file, cancelled):
     return json.loads(result) if result else {}
 
 
-def _simple_mp4(info):
+def _simple_mp4(info, codec="h264"):
     streams = info.get("streams", [])
     if (not 1 <= len(streams) <= 2 or info.get("chapters")
             or info["format"]["tags"].get("major_brand") not in ("isom", "mp41", "mp42", "avc1", "iso2")):
         return False
     video = streams[0]
     duration = float(video.get("duration", 0))
-    return (video.get("codec_name") == "h264" and video.get("codec_tag_string") == "avc1"
+    return (video.get("codec_name") == codec and video.get("codec_tag_string") == ("av01" if codec == "av1" else "avc1")
             and video.get("avg_frame_rate") == video.get("r_frame_rate")
             and video.get("pix_fmt") == "yuv420p" and video.get("field_order") in ("progressive", "unknown")
             and not video.get("closed_captions") and not video.get("side_data_list")
@@ -183,8 +183,8 @@ def _simple_mp4(info):
             and (len(streams) == 1 or streams[1].get("codec_name") == "aac"))
 
 
-def _same_video(source, output):
-    if not _simple_mp4(output) or len(source["streams"]) != len(output["streams"]):
+def _same_video(source, output, codec="h264"):
+    if not _simple_mp4(output, codec) or len(source["streams"]) != len(output["streams"]):
         return False
     # Container bookkeeping and the encoder name are expected to change.
     ignored_tags = {"major_brand", "minor_version", "compatible_brands", "encoder"}
@@ -193,9 +193,11 @@ def _same_video(source, output):
         for key, value in original.get("tags", {}).items():
             if key not in ignored_tags and candidate.get("tags", {}).get(key) != value:
                 return False
-        for key in ("codec_name", "width", "height", "pix_fmt", "sample_aspect_ratio", "color_range",
+        for key in ("width", "height", "pix_fmt", "sample_aspect_ratio", "color_range",
                     "color_space", "color_transfer", "color_primaries", "nb_frames", "sample_rate",
                     "channels", "channel_layout", "disposition", "avg_frame_rate"):
+            if codec == "av1" and key == "color_range" and {original.get(key), candidate.get(key)} <= {None, "tv"}:
+                continue
             if original.get(key) != candidate.get(key):
                 return False
         for key in ("duration", "start_time"):
@@ -204,22 +206,27 @@ def _same_video(source, output):
     return True
 
 
-def _video_candidate(source, target, cancelled):
+def _video_candidate(source, target, cancelled, av1_quality=None):
     ffmpeg, ffprobe = paths.find_tool("ffmpeg"), paths.find_tool("ffprobe")
     if not ffmpeg or not ffprobe:
         return False
     original = _probe(ffprobe, source, cancelled)
     if not _simple_mp4(original) or cancelled():
         return False
+    codec = "av1" if av1_quality else "h264"
+    encoder = ["libx264", "-threads:v", "1", "-preset", "veryfast", "-crf", "25"]
+    if av1_quality:
+        crf = {"high": "30", "balanced": "37", "small": "42"}[av1_quality]
+        encoder = ["libaom-av1", "-threads:v", "2", "-cpu-used", "6", "-row-mt", "1",
+                   "-b:v", "0", "-crf", crf]
     command = [ffmpeg, "-nostdin", "-y", "-v", "error", "-xerror", "-protocol_whitelist", "file",
                "-threads", "1", "-noautorotate", "-f", "mov", "-i", str(source),
-               "-map", "0", "-map_metadata", "0", "-c:v", "libx264", "-threads:v", "1",
-               "-preset", "veryfast", "-crf", "25", "-fps_mode", "passthrough", "-c:a", "copy",
+               "-map", "0", "-map_metadata", "0", "-c:v", *encoder, "-fps_mode", "passthrough", "-c:a", "copy",
                "-movflags", "+faststart", "-f", "mp4", str(target)]
     limit = source.stat().st_size * 9 // 10
     if _run(command, cancelled, target=target, limit=limit) is None or target.stat().st_size > limit:
         return False
-    return _same_video(original, _probe(ffprobe, target, cancelled))
+    return _same_video(original, _probe(ffprobe, target, cancelled), codec)
 
 
 def encode_candidate(source: Path, target: Path, cancelled=lambda: False) -> bool:

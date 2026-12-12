@@ -87,6 +87,29 @@ def install_child_job():
     return handle
 
 
+def open_web_version(demo=False):
+    """Start the web launcher independently of the desktop window's lifetime."""
+    import sys
+    from pathlib import Path
+    from . import paths
+    frozen = getattr(sys, "frozen", False)
+    executable = Path(sys.executable)
+    options = {}
+    if os.name == "nt":
+        if not frozen:
+            executable = executable.with_name("python.exe")
+        options["creationflags"] = subprocess.CREATE_NEW_CONSOLE | (0x01000000 if _child_job else 0)
+    else:
+        options["start_new_session"] = True
+    command = [str(executable)]
+    if not frozen:
+        command.append(str(paths.APP_DIR / "main.py"))
+    command.append("--console")
+    if demo:
+        command.extend(("--demo", "--port", "0"))
+    subprocess.Popen(command, cwd=paths.BASE_DIR, **options)
+
+
 def open_browser(url):
     """Launch the browser outside the media job, so exiting never kills Chrome."""
     if os.name=="nt" and _child_job:

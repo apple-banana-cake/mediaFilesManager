@@ -10,6 +10,9 @@ import time
 
 from .. import settings
 
+# Chrome derives the installed extension's stable ID from its manifest public key.
+CAPTURE_EXTENSION_ORIGIN = "chrome-extension://iaimeakcdgmoglolipnmgnodnibdaaca"
+
 def websocket(handler, service):
     key=handler.headers.get("Sec-WebSocket-Key","")
     try:
@@ -64,6 +67,8 @@ def websocket(handler, service):
                 service.diagnostics.event("bridge.connected",version=str(body.get("version",""))[:40])
             if body.get("error"): service.report_capture_error(body["error"])
             if body.get("type")=="ping": send(dict(type="pong"))
+            if body.get("type") == "phone_link":
+                service.phone_link_event(body.get("ticket"), body.get("event"))
     except (OSError, ValueError) as exc:
         reason=service.error_message(exc)
     finally:

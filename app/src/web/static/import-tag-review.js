@@ -48,7 +48,7 @@ async function chooseConflicts(batch, questions, esc){
   return true;
 }
 
-function tagVersions(body, originals){
+export function tagVersions(body, originals){
   const versions={};
   function checkMerge(tag){
     for(const id of tag.merge_ids||[])versions[id]=originals.get(id);

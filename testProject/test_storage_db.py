@@ -1,7 +1,9 @@
 """Exercise the storage worker's persistent checkpoints using a disposable catalog."""
 
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 
 import test_support  # noqa: F401 - redirects paths before app access
@@ -44,6 +46,51 @@ class StorageCheckTests(unittest.TestCase):
         self.assertEqual(self.ids(), [first, second, new])
         self.db.reset_storage_checks()
         self.assertEqual(self.ids("mode-b"), [first, second, new])
+
+    def test_revision_migration_and_rollback(self):
+        self.add("old.bin")
+        self.db.get_or_create_author("Original")
+        with self.db._lock, self.db.conn:
+            self.db.conn.execute("DROP TRIGGER revision_tag_INSERT")
+            self.db.conn.execute("DROP TABLE library_revision")
+        self.db.close()
+        self.db = Database(self.db.path)
+        peer = Database(self.db.path)
+        self.addCleanup(peer.close)
+        baseline = self.db.change_versions()
+        with self.assertRaisesRegex(ValueError, "rollback"):
+            with peer._lock, peer.conn:
+                peer.conn.execute("INSERT INTO tag(name) VALUES ('aborted')")
+                raise ValueError("rollback")
+        self.assertEqual(self.db.change_versions(), baseline)
+        peer.add_tag("visible")
+        self.assertGreater(self.db.change_versions()[1], baseline[1])
+        self.assertEqual(self.db.find_author("ORIGINAL")["name"], "Original")
+
+    def test_schema_initialization_waits_for_peer_storage_commit(self):
+        mid = self.add("inflight.bin")
+        peer = Database(self.db.path)
+        self.addCleanup(peer.close)
+        started = threading.Event()
+
+        def initialize():
+            with peer._lock:
+                peer.conn.set_trace_callback(lambda sql: started.set() if sql.startswith("BEGIN") else None)
+                try:
+                    peer._initialize_schema()
+                finally:
+                    peer.conn.set_trace_callback(None)
+
+        with ThreadPoolExecutor(1) as executor:
+            with self.db._lock, self.db.conn:
+                self.db.conn.execute("INSERT INTO storage_check (media_id, rel_path, policy_key) VALUES (?, ?, ?)",
+                                     (mid, "media/inflight.bin", "mode-a"))
+                future = executor.submit(initialize)
+                self.assertTrue(started.wait(2))
+                with self.assertRaises(TimeoutError):
+                    future.result(timeout=.1)
+            future.result(timeout=3)
+        self.assertEqual(peer.storage_candidates("mode-a", 0), [])
 
     def test_replacement_rename_and_archive_restore(self):
         path = paths.MEDIA_DIR / "cache-original.bin"

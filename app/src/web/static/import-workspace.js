@@ -50,7 +50,7 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
       cancel.textContent='取消导入';
       cancel.insertAdjacentHTML('afterend','<button type="button" class="button" data-import-cancel-all>取消全部批次导入</button>');
       heading.querySelector('[data-import-cancel-all]').onclick=()=>reviewAll(false).catch(fail);
-      heading.insertAdjacentHTML('beforeend','<button type="button" class="button" data-import-save-all data-tag-write>确认所有批次导入</button>');
+      cancel.parentElement.insertAdjacentHTML('beforeend','<button type="button" class="button" data-import-save-all data-tag-write>确认所有批次导入</button>');
       heading.querySelector('[data-import-save-all]').onclick=()=>reviewAll(true).catch(fail);
     }
     const entries=[...drafts.values()];
@@ -140,7 +140,10 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
   }
   async function finishDraft(draft,saved,...result){
     if(changing||current!==draft)return;
-    if(!saved && draft.dirty && !await askConfirmation('放弃这次导入及其未保存的修改？','放弃导入','取消本次导入'))return;
+    const discardMessage=draft.id.startsWith('pc-')
+      ? '这会删除电脑上的本批待导入文件和草稿。要保留草稿，请返回并点「交回电脑」。确定放弃？'
+      : '放弃这次导入及其未保存的修改？';
+    if(!saved && draft.dirty && !await askConfirmation(discardMessage,'放弃导入','取消本次导入'))return;
     changing=true;
     try{
       if(draft.editor){
@@ -311,8 +314,12 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
         sidebarContent();syncDirty();publish();
       }
     },
+    flush(leaving=false){
+      return Promise.all([...drafts.values()].map(d=>d.editor?.flush(leaving)));
+    },
     suspend(){
       current?.editor?.collect();
+      current?.editor?.flush().catch(fail);
       current?.panel.querySelectorAll('audio,video').forEach(player=>player.pause());
       visible=false;
       host.remove();

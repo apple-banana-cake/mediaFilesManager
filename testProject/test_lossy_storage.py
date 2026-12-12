@@ -9,7 +9,54 @@ from unittest.mock import patch
 
 from PIL import Image, PngImagePlugin
 
-from src import lossy_attributes, lossy_storage as codec, paths
+from src import lossy_attributes, lossy_storage as codec, paths, smart_storage
+
+
+class SmartEncoding(unittest.TestCase):
+    def test_keep_alpha_and_skip_unrepresentable_png_metadata(self):
+        source, target = paths.MEDIA_DIR / "alpha.png", paths.MEDIA_DIR / "alpha.out"
+        pic = Image.linear_gradient("L").resize((320, 240)).convert("RGBA")
+        pic.putalpha(Image.linear_gradient("L").resize(pic.size))
+        pic.save(source, compress_level=0)
+        self.assertEqual(smart_storage.encode(source, target, "image", "smart", "balanced", lambda:False), ".webp")
+        with Image.open(target) as decoded:
+            self.assertEqual(pic.tobytes(), decoded.tobytes())
+        info = PngImagePlugin.PngInfo()
+        info.add_text("credit", "keep this")
+        pic.save(source, pnginfo=info, compress_level=0)
+        self.assertIsNone(smart_storage.encode(source, target, "image", "smart", "balanced", lambda:False))
+
+    def test_animation_timing_and_single_play(self):
+        source, target = paths.MEDIA_DIR / "timed.gif", paths.MEDIA_DIR / "timed.out"
+        frames = [Image.new("RGB", (400, 350), color) for color in
+                  ("red", "blue", "green", "yellow", "cyan", "purple", "white", "black")]
+        for repeat in (0, 1):
+            frames[0].save(source, save_all=True, append_images=frames[1:],
+                           duration=[50,100]*4, loop=repeat)
+            self.assertEqual(smart_storage.encode(source, target, "animation", "smart", "high", lambda:False),
+                             None if repeat else ".webp")
+        with Image.open(target) as decoded:
+            for index, frame in enumerate(frames):
+                decoded.seek(index)
+                self.assertEqual(decoded.convert("RGB").tobytes(), frame.tobytes())
+                self.assertEqual(decoded.info["duration"], [50,100][index%2])
+
+    def test_avif_is_opt_in_and_obeys_quality(self):
+        Image.init()
+        if "AVIF" not in Image.SAVE:
+            self.skipTest("Pillow lacks AVIF")
+        source, target = paths.MEDIA_DIR / "photo.jpg", paths.MEDIA_DIR / "photo.tmp"
+        Image.effect_noise((400, 300), 50).convert("RGB").save(source, quality=100)
+        self.assertIsNone(smart_storage.encode(source, target, "image", "smart", "high", lambda:False))
+        sizes = []
+        for quality in ("high", "balanced", "small"):
+            self.assertEqual(smart_storage.encode(source, target, "image", "compact", quality, lambda:False), ".avif")
+            with Image.open(target) as decoded:
+                self.assertEqual(decoded.size, (400, 300))
+                self.assertEqual(decoded.format, "AVIF")
+            sizes.append(target.stat().st_size)
+        self.assertGreater(sizes[0], sizes[1])
+        self.assertGreater(sizes[1], sizes[2])
 
 
 class ReplacementAttributes(unittest.TestCase):
@@ -147,6 +194,11 @@ class VideoCandidates(unittest.TestCase):
             return subprocess.check_output([tool, "-v", "error", "-i", str(file),
                                             "-map", "0:a", "-c", "copy", "-f", "adts", "-"], timeout=30)
         self.assertEqual(audio(source), audio(target))
+        if b"libaom-av1" in subprocess.check_output([tool, "-hide_banner", "-encoders"]):
+            self.assertEqual(smart_storage.encode(source, target, "video", "compact", "balanced", lambda:False), ".mp4")
+            streams = codec._probe(paths.find_tool("ffprobe"), target, lambda: False)["streams"]
+            self.assertEqual([s["codec_name"] for s in streams], ["av1", "aac"])
+            self.assertEqual(audio(source), audio(target))
         multi = paths.MEDIA_DIR / "two-audio.mp4"
         subprocess.run([tool, "-v", "error", "-y", "-i", str(source), "-map", "0", "-map", "0:a",
                         "-c", "copy", str(multi)], check=True, timeout=30)

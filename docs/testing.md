@@ -2,17 +2,22 @@
 
 ## 命令与选择
 
+Android 接入使用 `python testProject/test_mobile.py`。设置 `MFM_TEST_JAVA=1` 后还会用构建所用的 JDK 和 SDK 运行 APK 的 Java TLS 代码，连接临时回环服务。界面使用 `python testProject/test_web_ui.py -k mobile_pairing -k pc_handoff`，模拟选择器和手机存储响应，设置 `MFM_LAYOUT_GUIDE_DIR` 可重拍手机和交接步骤图。扩展模拟分享、重复和页面切换见 `test_capture_completion.mjs`。真实站点登录、安装、系统分享、Android Keystore、系统相册与文件选择器、实际 Wi-Fi、断网重启、音视频解码仍需设备验收。
+
 `python testProject/test_review_workflows.py` 使用两个回环客户端复验同时保存、草稿领取、配置合并与导入重试，并检查恢复、导出、照片方向、动图时长和奇数尺寸视频。离屏浏览器测试另用同一浏览器配置的两个页面及两份独立浏览器配置，验证冲突提示、撤销、列表刷新和采集审核。
 
 根目录使用当前Python或`.venv/Scripts/python.exe`运行独立脚本，无需pytest或npm。
 
 | 范围 | 命令 |
 | --- | --- |
-| 两种 VBS 入口、桌面无控制台、窗口关闭释放端口、同库唤回、嵌套全屏恢复、主题滚动条、导入下载、帮助和 MP4 播放 | `python testProject/test_desktop.py`。使用临时项目副本和合成库，通过 FFmpeg 生成 H.264/AAC 短片。仅重拍操作图时将 `MFM_DESKTOP_GUIDE_DIR` 设为手册配图目录。 |
+| 两种 VBS 入口、桌面无控制台、窗口关闭释放端口、同库唤回、嵌套全屏恢复、主题滚动条、导入下载、帮助和页面内播放 | `python testProject/test_desktop.py`。使用临时项目副本和合成库。播放专项加 `-k mp4 -k native_webm -k inline_playback -k audio_only`，验证音视频解码、跨片段跳转、循环、全屏、画廊悬停、草稿重试、原生直放及请求边界。仅重拍视频操作图时将 `MFM_DESKTOP_GUIDE_DIR` 设为手册配图目录并用 `-k mp4_plays_in_page`。 |
 | 全部回归 | `python testProject/run_all.py` |
+| 两端同时使用 | `test_web.py` 检查共享偏好、任务摘要、锁等待取消和并发预览。用 `test_storage_db.py` 和 `test_storage_workflow.py` 验证旧库升级、回滚、跨端计量和重复处理。界面分别运行 `python testProject/test_web_ui.py -k peer_ -k large_filter -k task_failure` 和 `python testProject/test_desktop.py -k explicit_desktop_capture`。 |
+| 扩展同时发现两端、桌面采集及网页连接延时 | `python testProject/test_connection.py ConnectionTests` 包含阻塞桌面握手和标签读取的回归。将 `MFM_TEST_EXTENSION_BROWSER` 设为支持加载解压扩展的 Chromium 浏览器可执行文件，再运行 `python testProject/test_desktop.py DesktopTests.test_chromium_extension_direct_capture`。需要 Node；使用临时浏览器配置、端口和合成作品，检查自动连接、选择桌面端、快捷键和桌面审核。可选 `MFM_EXTENSION_GUIDE_DIR` 保存双端状态截图。 |
 | 组的磁盘目录、旧库整理、占用回滚、归档恢复、配置及分组 ZIP | `python testProject/test_group_folders.py`，仅使用临时目录 |
 | HTTP、上传、权限、媒体流、组、任务 | `python testProject/test_web.py` |
 | 媒体存储策略、NTFS 实际按需读取、数据库检查缓存及后台切换/重试 | `python testProject/test_media_storage.py`、`python testProject/test_storage_db.py`、`python testProject/test_storage_workflow.py`；原生压缩实测需要支持的 Windows NTFS 临时卷 |
+| 格式与画质、试压、像素查重及存储恢复 | `python testProject/test_lossy_storage.py`、`python testProject/test_storage_workflow.py`、`python testProject/test_web.py -k storage`。桌面播放用 `python testProject/test_desktop.py -k av1_storage`，手机离线清单用 `python testProject/test_mobile.py -k smart_storage`。界面用 `python testProject/test_web_ui.py -k storage_ -k cookbook_search`，仅重拍操作图时设置 MFM_LAYOUT_GUIDE_DIR 指向手册配图目录并使用 `-k smart_storage`。 |
 | 有损存储编码、启用确认和库内文件替换 | `python testProject/test_lossy_storage.py` 验证编解码，`test_storage_workflow.py` 验证后台处理，`test_web.py` 验证下载、Range 与 ZIP，`test_web_ui.py` 验证确认弹窗，`test_regressions.py` 验证配置恢复不会自动启用 |
 | 编辑事务、采集临时区、认证/WebSocket、配置链接/头像 | `python testProject/test_editor.py` |
 | 同类名称、全局标签删除、手动/继承合并、集合/恢复引用、规则配置迁移 | `python testProject/test_tag_aliases.py` |
@@ -22,7 +27,7 @@
 | 实际网页、原位编辑、差异确认、拖动分类、返回选择与草稿保护 | `python testProject/test_web_ui.py` |
 | 组卡片0–4项自适应、输入法组词期间节点/焦点/光标保留、两处显式标签合并与取消、多选合并至已有/新标签、模态弹层真实鼠标搜索、组编辑跨页草稿与成员定位 | 同上，使用合成图片与 composition 事件；输入法系统候选窗仍需真实浏览器人工确认 |
 | 问号提示的真实悬停/点击、键盘聚焦/Esc、模态清理、窄屏定位及不误触相邻功能 | `python testProject/test_web_ui.py` 中的 help 测试 |
-| 使用手册的直达条目、站内搜索、浏览器前进后退、窄屏及步骤图翻页 | `python testProject/test_web_ui.py -k cookbook`。静态入口、截图格式和目录边界使用 `python testProject/test_web.py -k guide` |
+| 使用手册的主题目录、常用问法、命中片段、常见问题、问号直达、浏览器前进后退、窄屏及步骤图翻页 | `python testProject/test_web_ui.py -k cookbook -k guide_ -k help_tooltip -k disabled_action_explains`。静态入口、截图格式和目录边界使用 `python testProject/test_web.py -k guide` |
 | 原图缩放、漫游悬停和可见两种模式下的动图、音视频播放与释放、首屏缩略图及预览请求、跨页筛选与分页、侧栏占用和设置维护状态 | `python testProject/test_web_ui.py`。图标按当前链接计数、只重试失败网站、旧链接迁移与缺失缩略图修复见 `python testProject/test_editor.py` |
 | 作者别名合并、来源上下文、配置及迁移 | `python testProject/test_author_aliases.py` |
 | 作者/平台及命名导入 | `python testProject/test_author_import_features.py`、`python testProject/test_authors.py` |
@@ -50,6 +55,8 @@ AI 连接与协议验证运行 `python testProject/test_ai.py`。使用合成密
 
 多批导入使用 `python testProject/test_web_ui.py -k batch_modifier_progress` 验证批次选择、成员进度及全部保存和取消。设置 `MFM_IMPORT_GUIDE_DIR` 可用合成导入重拍三张操作图。
 
+关闭后继续导入使用 `python testProject/test_editor.py -k restart`。覆盖本地与采集草稿、接收中断、损坏清单、双端隔离、正常退出及独立测试进程在第二份文件复制中直接退出。用 `python testProject/test_web_ui.py -k restart_import` 验证「继续导入」、编辑内容和 AI 建议恢复、取消后清理。仅重拍恢复提示时将 `MFM_RESTART_IMPORT_GUIDE_DIR` 设为手册配图目录。
+
 `test_capture.py -k capture_opens_editor_only` 验证首批、后续批次及后台完成查询。`-k extension_adapter_fixtures` 同时演练扩展激活工具标签页和在原网页提示的两条路径。`test_web_ui.py -k later_capture_stays` 检查后续批次保留当前路由和待处理入口，设置 `MFM_LAYOUT_GUIDE_DIR` 可重拍工具页截图，另设 `MFM_CAPTURE_NOTICE_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER` 可重拍原网页提示图。
 
 `test_web_ui.py -k import_tag_conflicts` 用三批合成媒体检查相同分类自动沿用、冲突来源、返回草稿和逐项选择。`-k import_reviews_colliding_name` 检查名称被占用和新增的合并对象。`test_editor.py -k import_tag_versions` 检查排队期间标签再次修改或删除。重拍冲突选择配图时设置 `MFM_CONFLICT_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER`，待审核计数配图使用前述批次进度用例及 `MFM_LAYOUT_GUIDE_DIR`。
@@ -58,9 +65,9 @@ AI 连接与协议验证运行 `python testProject/test_ai.py`。使用合成密
 
 ## 验证边界
 
-`python testProject/test_ai.py` 核对公共前缀、编号回复、缓存额度与重开、并发复用、协议回退和各服务的 token 字段。`python testProject/test_editor.py -k ai_` 检查有效输入变更与失败重试。`python testProject/test_web_ui.py -k ai_resume_usage_and_refresh` 在两件合成作品上停止、继续、拒绝和强制重算；设置 `MFM_AI_USAGE_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER` 可重拍手册配图。合成响应只验证统计方式，实际缓存命中与费用需查看所选服务的用量。
+`python testProject/test_ai.py` 核对公共前缀、节省用量档位、按编号分组与旧回复还原、缓存额度与重开、并发复用、协议回退及普通和流式回复的 token 字段。`python testProject/test_editor.py -k ai_` 检查有效输入变更与失败重试。`python testProject/test_web_ui.py -k ai_resume_usage_and_refresh` 在两件合成作品上停止、继续、拒绝和强制重算；设置 `MFM_AI_USAGE_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER` 可重拍手册配图。合成响应只验证统计方式，实际缓存命中与费用需查看所选服务的用量。
 
-`python testProject/test_web_ui.py -k ai_library -k ai_tag_manager_organizes` 用临时模型响应验证独立打标页的多页组、混选、跨页勾选、预览与建议同步、批量审核、保存和放弃，以及标签页仅勾选部分变更。设置 `MFM_GUIDE_BROWSER` 及 `MFM_LIBRARY_AI_GUIDE_DIR`、`MFM_TAG_ORGANIZE_GUIDE_DIR` 可分别重拍对应手册图。
+`python testProject/test_web_ui.py -k ai_library -k ai_tag_manager_organizes -k ai_whole_library_reviews` 用临时模型响应验证独立打标页的多页组、混选、跨页勾选、预览与建议同步、批量审核、保存和放弃，以及标签页仅勾选部分变更、整理结果复用和强制重算。设置 `MFM_GUIDE_BROWSER` 及 `MFM_LIBRARY_AI_GUIDE_DIR`、`MFM_TAG_ORGANIZE_GUIDE_DIR` 可分别重拍对应手册图。
 
 `python testProject/test_web_ui.py -k ai_taxonomy` 从标签页进入编辑页，使用模拟模型验证自定义分类配色、双向同类名称、分类建议的取消、编辑和保存。设置 `MFM_AI_TAXONOMY_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER` 可生成对应的四张 Chrome 截图。
 
@@ -83,4 +90,4 @@ AI 连接与协议验证运行 `python testProject/test_ai.py`。使用合成密
 
 数据库及采集回归覆盖时间时区、旧值NULL、无效日期回滚、撤销/归档/配置合并、组与同源重复补空不覆盖；合成验证不代表已完成登录站点或特定网络验收。
 
-扩展作品面板用 test_capture.py 的 work_status、rule34_artist 和 test_web_ui.py 的 extension_work_panel 用例验证。设置 MFM_LAYOUT_GUIDE_DIR 可重拍扩展面板及多作者手册图，测试均使用合成作品。
+扩展图标的整份获取和冲突分支由 `python testProject/test_connection.py ConnectionTests` 验证，含状态异常和独立窗口回退。`python testProject/test_capture.py` 包含 X 单条动图、work_status 和 rule34_artist 用例。配置上文的 `MFM_TEST_EXTENSION_BROWSER` 后可运行 `python testProject/test_desktop.py -k chromium_extension`，无头浏览器直接调用工具栏处理函数，验证新作品生成草稿、重复点击显示草稿入口及双端选择。`python testProject/test_web_ui.py -k extension_work_panel` 验证列表勾选与记录跳转。设置 MFM_LAYOUT_GUIDE_DIR 可重拍扩展面板及多作者手册图，测试均使用合成作品。

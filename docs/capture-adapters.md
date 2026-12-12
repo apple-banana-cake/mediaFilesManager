@@ -18,7 +18,7 @@
 
 入口 `app/extension/tenor.js`。Tenor 支持 `tenor.com/view/…` 和带语言前缀的详情页。页面缓存可能同时包含先前浏览的作品和推荐作品。须用当前详情页的数字 ID 核对作品记录，兼容 `legacy_info.post_id` 和新版长整型字符串 ID。
 
-候选来自同一作品的 `media_formats.gif`、`media_formats.mediumgif`，以及当前详情页 JSON-LD 或主图结构化字段中的 `contentUrl`。页面切换后，即使缓存仍是上一作品，也可通过主面板和主图的作品 ID 核对归属。按像素数选择 GIF，同尺寸优先已知文件较大的一份。`htmlfromtenor` 样页的当前作品在另一条记录的相关推荐内，两个 GIF 分别为 498×373 和 640×480。扩展下载所选 GIF，服务端校验多帧 GIF、结束标记和尺寸，按原文件暂存到编辑页。标题、简介、标签、发布时间和可用的作者资料随动图进入草稿。浮球与快捷键可直接获取，扩展图标打开预览面板。
+候选来自同一作品的 `media_formats.gif`、`media_formats.mediumgif`，以及当前详情页 JSON-LD 或主图结构化字段中的 `contentUrl`。页面切换后，即使缓存仍是上一作品，也可通过主面板和主图的作品 ID 核对归属。按像素数选择 GIF，同尺寸优先已知文件较大的一份。`htmlfromtenor` 样页的当前作品在另一条记录的相关推荐内，两个 GIF 分别为 498×373 和 640×480。扩展下载所选 GIF，服务端校验多帧 GIF、结束标记和尺寸，按原文件暂存到编辑页。标题、简介、标签、发布时间和可用的作者资料随动图进入草稿。浮球与快捷键可直接获取，扩展图标按作品收录状态决定是否显示列表。
 
 ## TikTok 视频与图集
 
@@ -66,12 +66,16 @@ Flash、搜索、收藏或合集的批量采集、第三方镜像站尚未接入
 
 ## 本机桥接
 
-桌面窗口可在 Chrome 打开专用连接页 `/connect-chrome`，复用根页的连接标记和认证，连接页仅做发现。扩展 1.11.1 在需要显示工具时通过认证的 `POST /bridge/show-desktop` 唤回当前库的桌面窗口，找不到窗口时再打开工具网页。
+1.16.0 增加 Android 主动分享或粘贴完整作品链接。已配对设备用 `POST /api/phone/link` 提交。电脑只把校验过的站点、作品路径和必要参数经目标端桥接发给扩展。扩展打开临时标签页，核对当前活动页和适配器给出的作品身份，再查询重复状态。服务端在 `/bridge/prepare` 用一次性编号复核作品标识。完成后只放入待导入列表，手机从 `/api/phone/drafts` 查看结果。扩展不会把手机的请求转给另一套库，也不需要把站点登录状态带出浏览器。
 
-Chrome 116+ Manifest V3，服务默认8765端口。根网页由服务注入`mfm-connection`元数据（应用标识、协议2、实例标识和连接凭据），禁止缓存；普通网页Host/Origin规则继续保护它。扩展的loopback content script及安装/启动时的scripting扫描只读取本工具标记，并自动保存地址和凭据；变更端口、重启服务或恢复设置后，由新工具网页自动更新。不扫描任意本机端口，不公开无认证的凭据获取接口，不新增权限。
+扩展 1.14.0 启动、打开作品面板或重新检测时，同时查找网页版和桌面版。内置扩展的 manifest 公钥提供固定 ID；只有该扩展 Origin 向实际服务的 `POST /bridge/discover` 发送空请求，才能取得该端凭据。正常端口为 8765、8766。使用自定义或临时端口时，相应服务尝试在 18765 或 18766 发布实际端口，该监听器只返回端口提示，随服务退出。已有连接地址和已打开的管理器标签也参与发现。两套便携库占用相同发现端口时，仍可从目标库的连接页或「手动指定桌面端口」连接。
+
+两端都运行时，右键点击扩展图标，打开「选择媒体和接收端」可切换采集目标。左键点击图标和快捷键沿用该目标，浮球按发出命令的连接路由。从准备上传到完成通知均固定使用同一端。扩展通过认证的 `POST /bridge/show-desktop` 在对应桌面窗口打开草稿或已保存作品。网页采集在对应网页中审核。已处理完成的草稿由接收端保留，重启该端后可继续审核。未完成处理的作品需重新获取。
+
+Chrome 116+ Manifest V3。工具网页继续通过禁止缓存的 `mfm-connection` 标记兼容既有安装。已知地址、固定本机地址和网页发现并行；一个端仍在等待时，另一个端可以立即采集。首次启动短时重试，浏览器恢复前台和扩展定时唤醒也可重新检测。手动指定桌面端口的兼容流程保留原生窗口确认。
 扩展会给已经打开的工具页补充注入幂等发现脚本，支持工具页的重连按钮。消息校验扩展ID、sender.tab的loopback origin与所报origin一致。桥接仍要求 `chrome-extension://<id>` Origin及有效连接凭据；普通API不放宽。
 工具设置通过`/api/bridge/report`和实际WebSocket状态显示错误及扩展版本；扩展状态页只显示连接状态和重试按钮，无需任何用户配置。
-WebSocket以20秒心跳保持连接；重启/断线后重连，alarm作休眠后的补偿。浮球右键发送 show、左键发送 capture；作品页快捷键使用 auto 模式，扩展图标打开作品面板。连接建立及设置变化时服务向扩展发送 capture_shortcut，扩展同步已打开站点页的组合键。旧的分类型命令仍可接收。收到 show 时，扩展查找本工具现有标签并聚焦，获取目标为最后聚焦Chrome窗口的当前活动标签。浮球额外检查前台程序为Chrome，避免读取陈旧标签。
+WebSocket以20秒心跳保持连接；重启/断线后重连，alarm作休眠后的补偿。浮球右键发送 show、左键发送 capture；作品页快捷键使用 auto 模式。扩展图标左键先检查作品状态，右键菜单可主动打开面板。连接建立及设置变化时服务向扩展发送 capture_shortcut，扩展同步已打开站点页的组合键。旧的分类型命令仍可接收。收到 show 时，扩展查找本工具现有标签并聚焦，获取目标为最后聚焦Chrome窗口的当前活动标签。浮球额外检查前台程序为Chrome，避免读取陈旧标签。
 发现方式依据：[Chrome内容脚本网络边界](https://developer.chrome.com/docs/extensions/develop/concepts/network-requests)、[已打开页面的脚本注入示例](https://github.com/GoogleChrome/chrome-extensions-samples/tree/main/api-samples/scripting)。
 文档依据：[Chrome WebSocket示例](https://developer.chrome.com/docs/extensions/how-to/web-platform/websockets)、[DNR](https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest)。
 
@@ -90,11 +94,11 @@ WebSocket以20秒心跳保持连接；重启/断线后重连，alarm作休眠后
 - 哪些是作者名字/主页、作品简介/标签原名；翻译、别名、外链和来源网址各取哪些。
 - 无法取得原图时是否允许用户手动选择替代资源。未经确认不静默降级到缩略图。
 
-健康接口提供 `bridge_protocol`、`build`、`library_id` 和 `demo`。普通启动只复用协议、版本、库位置均匹配的普通服务。库标识按本地数据库规范路径计算，接口不传输本机路径。旧页面缺少连接标记或 Chrome 拒绝注入时，扩展提供对应诊断。
+健康接口提供 `bridge_protocol`、`build`、`library_id`、`runtime_mode` 和 `demo`。普通启动复用协议、版本、库位置及运行方式均匹配的服务。库标识按本地数据库规范路径计算，接口不传输本机路径。旧页面缺少连接标记或 Chrome 拒绝注入时，扩展提供对应诊断。
 
 ## 类型选择
 
-selectCapture按image/animation/video选择资源。Pixivうごイラ整体为animation，X animated_gif为animation且保留MP4，普通video为video；浮球和作品页快捷键使用 auto，保留完整作品及顺序。扩展图标打开 work.html。认证 POST /bridge/work-status 按站点作品编号查询已入库项目和待确认草稿；老库回查来源链接。prepare 可携带 work_total 和严格递增的 work_positions（从 1 起），每份成品对应一个序号。按项提交时扩展重新读取当前作品并核对来源和资源顺序。旧设置中的 floating_actions 已停用。
+selectCapture按image/animation/video选择资源。Pixivうごイラ整体为animation，X animated_gif为animation且保留MP4，普通video为video；浮球和作品页快捷键使用 auto，保留完整作品及顺序。扩展 1.15.0 移除了固定弹窗。左键点击图标时读取当前作品，按作品来源和媒体项数向接收端发送认证请求 POST /bridge/work-status。接口按站点作品编号查询已入库项目和待确认草稿，老库回查来源链接。仅当 state 为 none 且 drafts 为空时自动获取整份作品。saved、partial、linked 或已有草稿时打开 work.html，用户选择前不下载原件。状态查询失败则提示重试。右键菜单可手动打开同一面板。prepare 可携带 work_total 和严格递增的 work_positions（从 1 起），每份成品对应一个序号。按项提交时扩展重新读取当前作品并核对来源和资源顺序。旧设置中的 floating_actions 已停用。
 
 采集的播放类型贯穿草稿和正式保存。Tenor GIF 和 Pixiv 的原始 GIF 直接保留字节。Pixiv 提供原帧时按时序生成无损动画 WebP。X 返回 `animated_gif` 的 MP4 播放版本时保留 MP4，普通视频按视频保存。以上三种动图在库内均为 `animation`。站点定义见 [Pixiv うごイラ说明](https://www.pixiv.help/hc/en-us/articles/235584628-What-are-Ugoira) 和 [X 媒体对象](https://docs.x.com/x-api/fundamentals/data-dictionary#media)。
 
