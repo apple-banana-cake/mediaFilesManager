@@ -634,15 +634,11 @@ class DesktopLaunchTests(unittest.TestCase):
         from contextlib import ExitStack
         from src.runtime import activate_desktop
         with tempfile.TemporaryDirectory() as temp:
-            project = Path(temp)
-            shutil.copytree(paths.APP_DIR, project / "app", ignore=shutil.ignore_patterns("__pycache__", "bin"))
             # Request the same port in both launchers to exercise fallback as well as isolation.
             import socket
             with socket.socket() as available:
                 available.bind(("127.0.0.1", 0))
                 preferred = available.getsockname()[1]
-            command = [sys.executable, "-B", str(project / "app/main.py"), "--no-floating", "--port", str(preferred)]
-
             def api(port, route, body=None, headers=None, expected=200):
                 client = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
                 try:
@@ -657,6 +653,11 @@ class DesktopLaunchTests(unittest.TestCase):
 
             for first, second in (("web", "desktop"), ("desktop", "web")):
                 with self.subTest(first=first), ExitStack() as cleanup:
+                    # Each order leaves a persistent draft. Start the next order with its own empty library.
+                    project = Path(temp) / first
+                    shutil.copytree(paths.APP_DIR, project / "app", ignore=shutil.ignore_patterns("__pycache__", "bin"))
+                    command = [sys.executable, "-B", str(project / "app/main.py"), "--no-floating", "--port", str(preferred)]
+
                     def start(mode):
                         flag = "--desktop" if mode == "desktop" else "--no-browser"
                         log = cleanup.enter_context((project / (mode + ".log")).open("w+b", buffering=0))
