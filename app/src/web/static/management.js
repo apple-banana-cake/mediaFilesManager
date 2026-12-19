@@ -1,4 +1,5 @@
 import {modelLabel} from '/ai-settings.js';
+import {autoEfforts, effortLabel} from '/ai-rules.js';
 import {askConfirmation} from '/dialog.js';
 import {categoryMark, tagMark, findTagForCategory, tagAliasPlan, tagMergeDialog, helpTip} from "/media-meta.js";
 import {categoryInput, enhanceControls, pagination} from "/controls.js";
@@ -255,7 +256,10 @@ export function createTagManager({
     let active = true;
     if (!modal('AI 整理标签', '<label class="field">整理范围<select id="tag-ai-scope">' + localOption + '<option value="all" ' + (defaultAll ? 'selected' : '') + '>全库（' + library.length + '）</option></select></label>' +
       '<p>优先复用相同输入的本地结果。需要请求模型时，只发送所选标签、同类名称和分类文字。</p>' +
-      '<label class="field">思考强度<select id="tag-ai-effort"><option value="economy">节省用量</option><option value="">服务默认</option></select></label>' +
+      '<div class="ai-rule-row"><label class="field">思考强度<select id="tag-ai-effort"></select></label>'+
+      '<label class="field">规则模式<select id="tag-ai-rule"></select></label></div>'+
+      '<label class="check-label"><input type="checkbox" id="tag-ai-compact" checked>节省用量格式</label>' +
+      '<p class="hint">格式和思考强度可自由组合。只发送所选模式的命名规则、标签页整理规则和通用补充。可在设置中编辑。</p>'+
       '<label><input type="checkbox" id="tag-ai-force"> 跳过本地缓存，重新请求模型</label>' +
       '<label class="field">连接<select id="tag-ai-profile" disabled></select></label><label class="field">模型<select id="tag-ai-model" disabled></select></label><button type="button" class="button" id="tag-ai-refresh" disabled>刷新模型</button><p id="tag-ai-status" role="status">正在读取连接…</p>', async () => {
         const profile = profiles.find(p => p.id === document.querySelector('#tag-ai-profile').value);
@@ -266,28 +270,57 @@ export function createTagManager({
         try {localStorage.setItem(prefKey(profile), model);} catch {}
         const request = {profile_id: profile.id, expected_base: profile.base, expected_format: profile.format, model,
           effort: document.querySelector('#tag-ai-effort').value,
+          compact:document.querySelector('#tag-ai-compact').checked,rule_id:document.querySelector('#tag-ai-rule').value,
           reuse: document.querySelector('#tag-ai-force').checked ? 'refresh' : 'auto'};
+        request.rule_version=ruleModes.find(m=>m.id===request.rule_id).version;
+        try{localStorage.setItem(prefKey(profile)+'-'+model,JSON.stringify({effort:request.effort,compact:request.compact,rule:request.rule_id}));}catch{}
         const scopeLabel = document.querySelector('#tag-ai-scope').selectedOptions[0].textContent;
         closeModal(false);
         openTagReview({
           request: {...request, ...(all ? {scope: 'all'} : {ids: local})}, token: meta().token,
           profile: profile.name + ' · ' + model, scopeLabel
         });
-      }, '生成建议', () => {active = false;}, {topic: 'aiTagOrganize', text: '可整理勾选项、当前页或全库。「节省用量」优先关闭额外推理或选低档，无法确认支持时用服务默认。确认保存后生效。'})) return;
-    let profiles = [];
+      }, '生成建议', () => {active = false;}, {topic: 'aiTagOrganize', text: '节省用量格式用编号和分组缩短回复。取消后逐条返回完整字段。思考强度另选，刷新模型可获取具体档位。确认保存后生效。'})) return;
+    let profiles = [], ruleModes=[];
     const prefKey = p => 'mfm-tag-model-' + JSON.stringify([meta().library_id, p.id, p.format, p.base]);
     const submit = document.querySelector('#modal-submit');
     submit.disabled = true;
     try {
-      ({profiles} = await api('/api/ai/profiles', {}));
+      ({profiles,rule_modes:ruleModes} = await api('/api/ai/profiles', {}));
       if (!active) return;
       const picker = document.querySelector('#tag-ai-profile');
       const models = document.querySelector('#tag-ai-model'), refresh = document.querySelector('#tag-ai-refresh');
       const note = document.querySelector('#tag-ai-status');
       picker.replaceChildren(...profiles.map(p => new Option(p.name, p.id)));
       const catalogs = new Map();
+      const effort=document.querySelector('#tag-ai-effort'), rule=document.querySelector('#tag-ai-rule'), compact=document.querySelector('#tag-ai-compact');
+      rule.replaceChildren(...ruleModes.map(m=>new Option(m.name,m.id)));
+      async function showOptions(keep=false){
+        const profile=profiles.find(p=>p.id===picker.value),model=models.value;
+        let saved;
+        try{saved=JSON.parse(localStorage.getItem(prefKey(profile)+'-'+model));}catch{}
+        const choice=keep?effort.value:saved?.effort??'auto_min';
+        if(!keep){
+          rule.value=ruleModes.some(m=>m.id===saved?.rule)?saved.rule:ruleModes[0].id;
+          compact.checked=saved?.compact!==false;
+        }
+        const setLevels=(levels,value)=>{
+          const options=[...new Set(['auto_min',...autoEfforts,'',...levels])];
+          effort.replaceChildren(...options.map(v=>new Option(effortLabel(v),v)));
+          effort.value=options.includes(value)?value:'';
+        };
+        setLevels([choice],choice);
+        try{
+          const data=await api('/api/ai/models',{id:profile.id,expected_base:profile.base,expected_format:profile.format,
+            usage_model:model,cached_only:true});
+          if(!active||picker.value!==profile.id||models.value!==model||data.model!==model||data.discovered===false)return;
+          if(data.notice)note.textContent=data.notice;
+          else if(data.efforts)setLevels(data.efforts,effort.value);
+        }catch(error){if(active&&picker.value===profile.id)note.textContent=error.message;}
+      }
+      models.onchange=()=>showOptions();
 
-      function showModels() {
+      function showModels(previous) {
         const profile = profiles.find(p => p.id === picker.value);
         if (!profile) return;
         let preferred;
@@ -295,6 +328,8 @@ export function createTagManager({
         const names = catalogs.get(profile.id) || [...new Set([profile.model, ...Object.keys(profile.model_tests || {}), preferred].filter(Boolean))];
         models.replaceChildren(...names.map(m => new Option(modelLabel(m, profile.model_tests), m)));
         models.value = names.includes(preferred) ? preferred : names.includes(profile.model) ? profile.model : names[0];
+        if(names.includes(previous))models.value=previous;
+        showOptions(models.value===previous);
         submit.disabled = models.disabled = refresh.disabled = false;
         note.textContent = '';
       }
@@ -305,11 +340,10 @@ export function createTagManager({
         refresh.disabled = true;
         note.textContent = '正在读取模型目录…';
         try {
-          const reply = await api('/api/ai/models', {id: profile.id, expected_base: profile.base, expected_format: profile.format});
+          const reply = await api('/api/ai/models', {id: profile.id, expected_base: profile.base, expected_format: profile.format,usage_model:previous});
           catalogs.set(profile.id, reply.models);
           if (active && picker.value === profile.id) {
-            showModels();
-            if (reply.models.includes(previous)) models.value = previous;
+            showModels(previous);
           }
         } catch (error) {
           if (active && picker.value === profile.id) note.textContent = error.message;

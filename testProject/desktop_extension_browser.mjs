@@ -11,8 +11,9 @@ const extension=path.join(profile,'test-extension');
 await cp(path.resolve(import.meta.dirname,'../app/extension'),extension,{recursive:true});
 // Keep all discovery traffic inside the fixture even if a personal manager is running.
 const workerFile=path.join(extension,'background.js'), originalWorker=await readFile(workerFile,'utf8');
-const fixtureWorker=originalWorker.replace(/^const discoveryPorts=\[[0-9,]+\];/m,
-  'const discoveryPorts='+JSON.stringify([Number(webPort),Number(desktopLocator)].filter(Boolean))+';');
+const fixturePorts = {web: webPort === '0' ? [] : [Number(webPort)], desktop: [Number(desktopLocator)]};
+const fixtureWorker = originalWorker.replace(/^const discoveryPorts = \{[^}]+\};/m,
+  'const discoveryPorts = ' + JSON.stringify(fixturePorts) + ';');
 assert.notEqual(fixtureWorker,originalWorker);
 // Headless Chromium has no clickable toolbar. Expose its handler only in the temporary copy.
 await writeFile(workerFile,fixtureWorker+'\nglobalThis.testToolbarClick=toolbarClick;\n');

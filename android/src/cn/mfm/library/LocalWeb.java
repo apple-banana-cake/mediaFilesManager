@@ -76,10 +76,14 @@ final class LocalWeb implements Closeable {
         }
     }
     static void pipe(InputStream in,OutputStream out,long remaining) throws IOException {
+        boolean exact=remaining!=Long.MAX_VALUE;
         byte[] buffer=new byte[65536];
         while (remaining>0) {
             int read=in.read(buffer,0,(int)Math.min(buffer.length,remaining));
-            if (read<0) break;
+            if (read<0) {
+                if (exact) throw new EOFException("传输中断，文件不完整");
+                break;
+            }
             out.write(buffer,0,read);
             remaining-=read;
         }
@@ -164,6 +168,22 @@ final class LocalWeb implements Closeable {
             JSONObject body=new JSONObject();
             if (post) {
                 int length=Integer.parseInt(headers.getOrDefault("Content-Length","0"));
+                if (target.equals("/api/tools/run")) {
+                    if (length<6 || length>512*1024*1024+65540 ||
+                        !"application/octet-stream".equalsIgnoreCase(headers.get("Content-Type")))
+                        throw new IOException("工具文件无效或合计超过 512 MiB");
+                    proxy(target,in,length);
+                    return;
+                }
+                if (target.equals("/phone/save-frame") || target.equals("/phone/save-clip")) {
+                    boolean frame=target.endsWith("frame");
+                    if (length<1 || length>(frame?12:1)*1024*1024) throw new IOException("片段或画面大小无效");
+                    data=new byte[length];
+                    new DataInputStream(in).readFully(data);
+                    activity.saveSample(data,frame);
+                    json(200,new JSONObject());
+                    return;
+                }
                 if (length<0 || length>8*1024*1024) throw new IOException("请求过大");
                 data=new byte[length];
                 new DataInputStream(in).readFully(data);
@@ -190,9 +210,20 @@ final class LocalWeb implements Closeable {
                 }
                 return;
             }
-            proxy(target,data);
+            proxy(target,post?new ByteArrayInputStream(data):null,post?data.length:0);
         }
         void phone(String path, Uri uri, boolean post, JSONObject body) throws Exception {
+            // WebView's loopback port (and hence localStorage origin) changes at launch.
+            if (path.equals("/phone/pins")) {
+                android.content.SharedPreferences prefs=activity.getPreferences(0);
+                if (post) {
+                    JSONArray pins=body.getJSONArray("pins");
+                    if (pins.length()>128 || pins.toString().length()>4096) throw new IOException("置顶列表过长");
+                    prefs.edit().putString("tool-pins",pins.toString()).apply();
+                }
+                json(200,new JSONObject().put("pins",new JSONArray(prefs.getString("tool-pins","[]"))));
+                return;
+            }
             if (!post) {
                 if (path.equals("/phone/state")) {
                     json(200,offline.state().put("address",connection.address()).put("drafts",drafts.list())
@@ -210,6 +241,18 @@ final class LocalWeb implements Closeable {
                 throw new IOException("未知请求");
             }
             switch(path) {
+                case "/phone/update":
+                    json(200,AppUpdate.check(activity,connection.get()));
+                    return;
+                case "/phone/install":
+                    String digest=body.getString("sha256");
+                    if (!digest.matches("[0-9a-f]{64}")) throw new IOException("请重新检查更新");
+                    if (!activity.getPackageManager().canRequestPackageInstalls()) {
+                        activity.requestInstallAccess();
+                        json(200,new JSONObject().put("permission",true));return;
+                    }
+                    AppUpdate.install(activity,connection.get(),digest);
+                    break;
                 case "/phone/connect":
                     connection.connect(body.optString("address",connection.address()),body.optString("code"));
                     offline.sync();
@@ -231,15 +274,16 @@ final class LocalWeb implements Closeable {
             }
             json(200,new JSONObject());
         }
-        void proxy(String target,byte[] data) throws Exception {
-            HttpsURLConnection c=connection.get().open(target,data!=null);
+        void proxy(String target,InputStream body,int length) throws Exception {
+            HttpsURLConnection c=connection.get().open(target,body!=null);
             try {
                 for (String key:new String[]{"X-Library-Page","Range"})
                     if (headers.containsKey(key)) c.setRequestProperty(key,headers.get(key));
                 if (head) c.setRequestMethod("HEAD");
-                if (data!=null) {
-                    c.setFixedLengthStreamingMode(data.length);
-                    try (OutputStream dest=c.getOutputStream()) { dest.write(data); }
+                if (body!=null) {
+                    if (target.equals("/api/tools/run")) c.setRequestProperty("Content-Type","application/octet-stream");
+                    c.setFixedLengthStreamingMode(length);
+                    try (OutputStream dest=c.getOutputStream()) { pipe(body,dest,length); }
                 }
                 int code=c.getResponseCode();
                 String extra="";

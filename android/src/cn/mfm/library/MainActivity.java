@@ -22,8 +22,10 @@ public final class MainActivity extends Activity {
     private WebChromeClient.CustomViewCallback fullCallback;
     private final ExecutorService files=Executors.newSingleThreadExecutor();
     private String download;
+    private byte[] sample;
+    private ValueCallback<Uri[]> toolPicker;
     volatile String sharedLink="";
-    private static final int PICK=101,EXPORT=102;
+    private static final int PICK=101,EXPORT=102,TOOL_PICK=103,SAMPLE=104,ALLOW_UPDATE=105;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -54,6 +56,23 @@ public final class MainActivity extends Activity {
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         settings.setUserAgentString(settings.getUserAgentString()+" MediaFilesManagerAndroid/1");
         view.setWebChromeClient(new WebChromeClient(){
+            @Override public boolean onShowFileChooser(WebView web,ValueCallback<Uri[]> callback,
+                                                        FileChooserParams params) {
+                if (toolPicker!=null || local==null || web.getUrl()==null ||
+                        !web.getUrl().startsWith(local.origin+"/")) return false;
+                Set<String> types=new LinkedHashSet<>();
+                for (String accept:params.getAcceptTypes())
+                    for (String type:accept.split(","))
+                        if (type.trim().matches("(image|audio|video)/([*]|gif|webp|png)")) types.add(type.trim());
+                if (types.isEmpty()) return false;
+                Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,types.toArray(new String[0]))
+                    .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,params.getMode()==FileChooserParams.MODE_OPEN_MULTIPLE)
+                    .putExtra(Intent.EXTRA_LOCAL_ONLY,true);
+                try { startActivityForResult(picker,TOOL_PICK); toolPicker=callback; }
+                catch (ActivityNotFoundException e) { notifyUser("没有可用的文件选择器"); callback.onReceiveValue(null); }
+                return true;
+            }
             @Override public void onShowCustomView(View v, CustomViewCallback cb) {
                 if (video!=null) { cb.onCustomViewHidden(); return; }
                 video=v; fullCallback=cb;
@@ -127,6 +146,17 @@ public final class MainActivity extends Activity {
     private void notifyUser(String text) {
         runOnUiThread(()->Toast.makeText(this,text,Toast.LENGTH_LONG).show());
     }
+    void requestInstallAccess() {
+        runOnUiThread(()->{
+            if (isDestroyed()) return;
+            try {
+                startActivityForResult(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:"+getPackageName())),ALLOW_UPDATE);
+            } catch (ActivityNotFoundException | SecurityException e) {
+                notifyUser("请在系统设置中允许此应用安装更新，再点下载并更新");
+            }
+        });
+    }
     void select(boolean album) {
         runOnUiThread(()->{
             if (album && Build.VERSION.SDK_INT>=33) {
@@ -145,8 +175,22 @@ public final class MainActivity extends Activity {
             catch (ActivityNotFoundException e) { notifyUser("找不到系统选择器，请尝试本机文件"); }
         });
     }
+    // WebView cannot pass a blob: URL to the system download manager. These
+    // bounded previews stay in memory until the user chooses a destination.
+    void saveSample(byte[] bytes,boolean frame) {
+        runOnUiThread(()->{
+            if (isDestroyed() || sample!=null) return;
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType(frame?"image/png":"audio/wav")
+                    .putExtra(Intent.EXTRA_TITLE,frame?"search-frame.png":"search-audio.wav"),SAMPLE);
+                sample=bytes;
+            } catch (ActivityNotFoundException e) { notifyUser("没有可用的保存位置"); }
+        });
+    }
     private void export(String url,String disposition) {
         if (local==null || !url.startsWith(local.origin+"/")) return;
+        if (download!=null) { notifyUser("请先选择上一个文件的保存位置"); return; }
         String path=url.substring(local.origin.length());
         if (!path.matches("/(media/[0-9]+|download/[a-f0-9]{32}/[^/]+)(\\?.*)?")) return;
         download=path;
@@ -162,30 +206,68 @@ public final class MainActivity extends Activity {
                     file=d!=null && d.contains("UTF-8''")?Uri.decode(d.split("UTF-8''",2)[1]):
                         URLUtil.guessFileName(url,disposition,type);
                 } finally { c.disconnect(); }
-                runOnUiThread(()->startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE).setType(type).putExtra(Intent.EXTRA_TITLE,file),EXPORT));
-            } catch (Exception e) { notifyUser(LocalWeb.message(e)); }
+                runOnUiThread(()->{
+                    if (isDestroyed()) return;
+                    try {
+                        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE).setType(type).putExtra(Intent.EXTRA_TITLE,file),EXPORT);
+                    } catch (ActivityNotFoundException e) { download=null; notifyUser("没有可用的保存位置"); }
+                });
+            } catch (Exception e) { runOnUiThread(()->download=null); notifyUser(LocalWeb.message(e)); }
         });
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
-        if (result!=RESULT_OK || data==null) return;
+        if (request==ALLOW_UPDATE) {
+            if (view!=null) view.evaluateJavascript("window.phoneInstallAccess?.("+
+                getPackageManager().canRequestPackageInstalls()+")",null);
+            return;
+        }
+        if (request==TOOL_PICK && toolPicker!=null) {
+            ValueCallback<Uri[]> callback=toolPicker;
+            toolPicker=null;
+            Set<Uri> selected=new LinkedHashSet<>();
+            if (result==RESULT_OK && data!=null) {
+                if (data.getClipData()!=null)
+                    for (int i=0;i<data.getClipData().getItemCount();i++)
+                        selected.add(data.getClipData().getItemAt(i).getUri());
+                if (data.getData()!=null) selected.add(data.getData());
+            }
+            selected.removeIf(uri->uri==null || !"content".equals(uri.getScheme()));
+            callback.onReceiveValue(selected.isEmpty()?null:selected.toArray(new Uri[0]));
+            return;
+        }
+        if (request==SAMPLE) {
+            byte[] bytes=sample;
+            sample=null;
+            if (bytes!=null && result==RESULT_OK && data!=null && data.getData()!=null)
+                files.execute(()->{
+                    try (OutputStream out=getContentResolver().openOutputStream(data.getData())) {
+                        out.write(bytes);
+                    } catch (Exception e) { notifyUser("未能保存文件"); return; }
+                    notifyUser("已保存文件");
+                });
+            return;
+        }
         if (request==EXPORT && download!=null) {
             String path=download;
+            download=null;
+            if (result!=RESULT_OK || data==null || data.getData()==null) return;
             files.execute(()->{
                 try {
                     HttpsURLConnection c=local.connection.get().open(path,false);
                     try {
                         if (c.getResponseCode()!=200) throw new IOException("下载失败");
                         try (InputStream in=c.getInputStream(); OutputStream out=getContentResolver().openOutputStream(data.getData())) {
-                            LocalWeb.pipe(in,out,Long.MAX_VALUE);
+                            long length=c.getContentLengthLong();
+                            LocalWeb.pipe(in,out,length<0 ? Long.MAX_VALUE : length);
                         }
                     } finally { c.disconnect(); }
                     notifyUser("已保存文件");
                 } catch (Exception e) { notifyUser(LocalWeb.message(e)); }
             });
         }
-        if (request!=PICK) return;
+        if (request!=PICK || result!=RESULT_OK || data==null) return;
         Set<Uri> uris=new LinkedHashSet<>();
         if (data.getClipData()!=null)
             for (int i=0;i<data.getClipData().getItemCount();i++) uris.add(data.getClipData().getItemAt(i).getUri());
@@ -201,7 +283,8 @@ public final class MainActivity extends Activity {
     }
     @Override public void onBackPressed() {
         if (video!=null) { exitVideo();return; }
-        view.evaluateJavascript("(()=>{const d=[...document.querySelectorAll('dialog[open]')].pop();"+
+        view.evaluateJavascript("(()=>{if(window.phoneCloseChoices?.())return true;"+
+            "const d=[...document.querySelectorAll('dialog[open]')].pop();"+
             "if(d){if(d.dispatchEvent(new Event('cancel',{cancelable:true})))d.close();return true}return false})()",r->{
             if ("true".equals(r)) return;
             if (view.canGoBack()) view.goBack();
@@ -212,6 +295,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() { view.onPause(); super.onPause(); }
     @Override protected void onResume() { super.onResume();view.onResume(); }
     @Override protected void onDestroy() {
+        if (toolPicker!=null) toolPicker.onReceiveValue(null);
         files.shutdownNow();
         try { if (local!=null) local.close(); } catch (IOException ignored) {}
         root.removeAllViews();view.destroy();super.onDestroy();

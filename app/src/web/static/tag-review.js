@@ -186,7 +186,7 @@ export function startTagReview(root,launch,{pageId,id,close,notice,onSaved}){
     '<button class="button" data-pane="review" aria-controls="org-review">整理建议</button></nav></header>'+
     '<div class="org-panes"><section id="org-activity"><header><h2>模型活动</h2></header><div class="org-scroll">'+
     '<ol id="org-events" aria-label="活动记录"></ol><section hidden><h3>思考摘要</h3><pre id="org-summary"></pre></section>'+
-    '<section hidden><h3>模型输出</h3><pre id="org-output"></pre></section></div></section>'+
+    '<section hidden><h3>模型输出</h3><pre id="org-output"></pre><p id="org-output-status"></p></section></div></section>'+
     '<div class="org-divider" tabindex="0" role="separator" aria-label="调整分栏宽度" aria-orientation="vertical" aria-controls="org-activity"></div>'+
     '<section id="org-review"><header><h2>整理建议</h2><label hidden><input type="checkbox" id="org-all">选择全部</label></header>'+
     '<p id="org-receipt" role="status" hidden></p><div class="org-scroll"><p id="org-note">模型回复完整并校验后，建议会按类型列在这里。</p><div id="org-rows"></div><div id="org-pages"></div></div></section></div>'+
@@ -199,26 +199,37 @@ export function startTagReview(root,launch,{pageId,id,close,notice,onSaved}){
   let review,running=true,saving=false,closed=false,frame=0;
   let visible=true,complete=false;
   const buffers={},limit=32000;
+  const scroll=$('activity').querySelector('.org-scroll');
+  function updateActivity(render){
+    // Validation can finish before the last animation frame paints the model text.
+    const follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<30;
+    render();
+    if(follow)scroll.scrollTop=scroll.scrollHeight;
+  }
   function release(){
     return fetch('/api/ai/review-release',{method:'POST',headers,body:JSON.stringify({review_id:id}),keepalive:true}).catch(()=>{});
   }
-  function log(message){
+  function log(message,final=false){
     const item=document.createElement('li');
     item.textContent=message;
     const list=$('events');
-    if(list.children.length>=80)list.firstElementChild.remove();
-    list.append(item);
+    updateActivity(()=>{
+      if(list.children.length>=80)list.firstElementChild.remove();
+      list.append(item);
+      if(final&&buffers.output){
+        $('output-status').textContent=message+(buffers.output.clipped?' · 仅预览最后约 32,000 个字符':'');
+      }
+    });
   }
   function flush(){
     frame=0;
-    const scroll=$('activity').querySelector('.org-scroll');
-    const follow=running&&scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<30;
-    for(const [kind,buffer] of Object.entries(buffers)){
-      const node=$(kind);
-      node.parentElement.hidden=false;
-      node.textContent=(buffer.clipped?'…（显示最近的输出）\n':'')+buffer.text;
-    }
-    if(follow)scroll.scrollTop=scroll.scrollHeight;
+    updateActivity(()=>{
+      for(const [kind,buffer] of Object.entries(buffers)){
+        const node=$(kind);
+        node.parentElement.hidden=false;
+        node.textContent=(buffer.clipped?'…（仅预览最后约 32,000 个字符）\n':'')+buffer.text;
+      }
+    });
   }
   function receive({kind,value}){
     if(kind==='error')throw new Error(value);
@@ -242,7 +253,7 @@ export function startTagReview(root,launch,{pageId,id,close,notice,onSaved}){
         if(cached!=null && output!=null && cached<=input && input+output>0)
           log('命中输入占全部 token '+(100*cached/(input+output)).toFixed(2)+'%');
       }
-      log('已完成校验，生成 '+count+' 条建议');
+      log('已完成校验，生成 '+count+' 条建议',true);
       panes.ready();
       reportReview(count?'待审核 '+count+' 条':'整理完成，未发现需要修改的标签',count);
     }
@@ -320,7 +331,7 @@ export function startTagReview(root,launch,{pageId,id,close,notice,onSaved}){
       running=false;
       await release();
       if(closed)return;
-      log(error.message);
+      log(error.message,true);
       $('state').textContent='生成未完成';
       $('save').dataset.disabledReason='生成未完成，本轮没有可保存的建议。';
       $('note').textContent=error.message;

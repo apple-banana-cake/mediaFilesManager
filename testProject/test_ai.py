@@ -121,6 +121,28 @@ class APIFormats(unittest.TestCase):
         self.assertEqual(result[4]["parts"][1],dict(name="春天",category="季节"))
         self.assertEqual(json.loads(send.call_args.args[1].split("Input data:\n")[1])["reference_tags"],[[6,"词6"]])
 
+    def test_organization_does_not_guess_merge_direction(self):
+        tags={i:dict(name=f"词{i}",category_name="",aliases=[]) for i in (1,2,3)}
+        ambiguous=["merge",[2,1],"同义"]
+        valid=["merge",3,1,"同义"]
+        seen=[]
+        from src.db import AITagCache
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ai_api,"generate",side_effect=[
+            json.dumps({"suggestions":[ambiguous]}),
+            '{"suggestions":[["merge",3,1,"同义"],["merge',
+            json.dumps({"suggestions":[ambiguous,valid]})
+        ]) as generate:
+            cache=ai_api.ai_cache.TagResults(AITagCache(Path(tmp)/"library.db"))
+            with self.assertRaisesRegex(ValueError,"要保留的标签"):
+                ai_api.organize_tags({},tags,[],cache=cache)
+            with self.assertRaisesRegex(ValueError,"JSON"):
+                ai_api.organize_tags({},tags,[],cache=cache)
+            result=ai_api.organize_tags({"activity":lambda k,v:seen.append((k,v))},tags,[],cache=cache)
+            self.assertEqual(result,[dict(action="merge",id=3,target_id=1,reason="同义")])
+            self.assertTrue(any("1 条合并建议" in v for k,v in seen if k=="status"))
+            self.assertEqual(ai_api.organize_tags({},tags,[],cache=cache),result)
+            self.assertEqual(generate.call_count,3)
+
     def test_direct_provider_cache_and_economy_controls(self):
         catalogs=ai_api.ModelCatalogs()
         p=dict(format="responses",model="gpt-5.6",base="https://api.openai.com/v1",key="")
@@ -263,6 +285,45 @@ class APIFormats(unittest.TestCase):
                 transport.return_value=reply(events[:-1])
                 with self.assertRaisesRegex(ValueError,"完整"):
                     ai_api.generate(profile,"整理")
+
+    def test_review_responses_final_text_completes_partial_deltas_once(self):
+        answer='{"suggestions":[["merge",2,1,"同义"]]}'
+        final={"type":"response.completed","response":{"output":[
+            {"type":"message","content":[{"type":"output_text","text":answer}]}]}}
+        for prefix in ("",answer[:22],answer):
+            with self.subTest(prefix=prefix):
+                events=[{"type":"response.output_text.delta","delta":prefix},final]
+                wire="".join("data: "+json.dumps(e)+"\n\n" for e in events)
+                seen=[]
+                result=ai_api.ai_stream.read_reply(io.BytesIO(wire.encode()),"responses",lambda k,v:seen.append((k,v)),10000)
+                self.assertEqual(result,answer)
+                self.assertEqual("".join(v for k,v in seen if k=="output"),answer)
+
+    def test_review_stream_distinguishes_output_limits_and_disconnects(self):
+        cases={
+            "responses":{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}},
+            "chat":{"choices":[{"finish_reason":"length"}]},
+            "anthropic":{"type":"message_delta","delta":{"stop_reason":"max_tokens"}},
+            "gemini":{"candidates":[{"finishReason":"MAX_TOKENS"}]},
+            "ollama":{"done":True,"done_reason":"length"},
+        }
+        for fmt,event in cases.items():
+            with self.subTest(fmt=fmt):
+                wire=("" if fmt=="ollama" else "data: ")+json.dumps(event)+"\n\n"
+                with self.assertRaisesRegex(ValueError,"达到输出长度上限"):
+                    ai_api.ai_stream.read_reply(io.BytesIO(wire.encode()),fmt,lambda *_:None,10000)
+        for wire in (b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n', b'data: {"choices":['):
+            with self.assertRaisesRegex(ValueError,"不完整"):
+                ai_api.ai_stream.read_reply(io.BytesIO(wire),"chat",lambda *_:None,10000)
+        with self.assertRaisesRegex(ValueError,"未完整|不完整") as error:
+            ai_api.ai_stream.read_reply(io.BytesIO(b'data: {"type":"response.incomplete"}\n\n'),"responses",lambda *_:None,10000)
+        self.assertNotIn("输出长度",str(error.exception))
+        with self.assertRaisesRegex(ValueError,"接收上限"):
+            ai_api.ai_stream.read_reply(io.BytesIO(b'data: {"type":"response.completed"}\n\n'),"responses",lambda *_:None,10)
+        for reason,message in [("max_output_tokens","输出长度上限"),("other","不完整")]:
+            reply=dict(status="incomplete",incomplete_details=dict(reason=reason),output=[])
+            with patch.object(ai_api,"request",return_value=reply),self.assertRaisesRegex(ValueError,message):
+                ai_api.generate(dict(format="responses",model="example"),"整理")
 
     def test_request_stream_usage_only_from_supported_chat_endpoints(self):
         for host in ("api.openai.com","api.deepseek.com","custom.example.test"):
@@ -675,7 +736,7 @@ class APIFormats(unittest.TestCase):
                         tag_categories={"海鸥": "颜色", "蓝色": "颜色"})
         rows = [
             dict(action="add", name="tern", category="鸟类"),
-            dict(action="add", name="hero", category="character"),
+            dict(action="add", name="hero", category="character", reason="标题明确写有角色名"),
             dict(action="move", name="蓝色", category="海鸟", reason="不在当前作品"),
             dict(action="move", name="缺席", category="鸟类", reason="不在样本内"),
             dict(action="move", name="海鸥", category="鸟类", reason=""),
@@ -713,6 +774,47 @@ class APIFormats(unittest.TestCase):
         model.assert_called_once()
         self.assertEqual([r["name"] for r in rows if r["action"]=="move"],names)
         self.assertIn(("画框","装裱方式"),[(r["name"],r["category"]) for r in rows])
+
+    def test_classification_has_own_limit_and_rejects_ambiguous_evidence(self):
+        names = [f"item{i:02d}" for i in range(65)]
+        metadata = dict(current=names, current_categories=dict.fromkeys(names, ""), categories=["鸟类","颜色","角色"],
+                        vocabulary=[])
+        moves = [["move",str(i),"鸟类","鸟名"] for i in range(1,66)]
+        reply = dict(suggestions=moves, new={"鸟类":[f"bird{i}" for i in range(70)]})
+        with patch.object(ai_api,"generate",return_value=json.dumps(reply)):
+            rows=ai_api.suggest({},metadata,None)
+        self.assertEqual([r["name"] for r in rows if r["action"]=="move"],names)
+        self.assertEqual(sum(r["action"]=="add" for r in rows),40)
+        reply = dict(classifications=[["", [1], "无效"], ["鸟类", ["1",2,3,"04",True,999]],
+                                      ["颜色",[2],"重复且冲突"], ["角色",[4],""], ["未知",[5],"不确定"]],
+                     uncertain=[3,"6"], suggestions=[dict(action="add",name="hero",category="character")])
+        audit={}
+        with patch.object(ai_api,"generate",return_value=json.dumps(reply)):
+            rows=ai_api.suggest({},metadata,None,audit=audit)
+        self.assertEqual([(r["name"],r["category"]) for r in rows],[(names[0],"鸟类")])
+        self.assertEqual(audit["conflicts"],set(names[1:3]))
+        self.assertIn(names[5],audit["uncertain"])
+        self.assertGreaterEqual(audit["invalid"],6)
+
+    def test_ai_existing_unclassified_add_does_not_guess_or_pick_first_conflict(self):
+        metadata=dict(current=[],vocabulary=["A","B","C"],tag_categories={"A":"","B":"","C":""},categories=["鸟类","颜色"])
+        reply=dict(suggestions=[["add","A","鸟类","鸟名"],["add","A","颜色","颜色名"],
+                                dict(action="add",name="B"),dict(action="add",name="C")],
+                   new={"鸟类":["C"]})
+        audit={}
+        with patch.object(ai_api,"generate",return_value=json.dumps(reply)):
+            rows=ai_api.suggest({},metadata,None,audit=audit)
+        self.assertEqual(audit["conflicts"],{"A"})
+        self.assertEqual([(r["name"],r["category"]) for r in rows],[("B",""),("C","鸟类")])
+        self.assertNotIn("fallback",rows[1])
+
+    def test_tagging_presets_only_choose_known_efforts(self):
+        catalogs=ai_api.ModelCatalogs()
+        profile=dict(format="responses",model="gpt-5.2",base="https://api.openai.com/v1",key="")
+        with patch.object(ai_api,"request",side_effect=AssertionError("unexpected network")):
+            for preset, level in (("economy","low"),("balanced","medium"),("accurate","high")):
+                self.assertEqual(catalogs.economical_effort(profile,preset)["effort"],level)
+                self.assertEqual(catalogs.economical_effort(dict(profile,base="https://example.test"),preset),{})
 
     def test_organization_uses_tagging_names_and_limits_actions_to_supplied_ids(self):
         tags={2:dict(name="Sky",category_name="颜色",aliases=["天空"]),3:dict(name="blue",category_name="",aliases=[])}

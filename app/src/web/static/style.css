@@ -121,6 +121,8 @@ h3{font-size:15px;margin:0 0 12px}
 .search-box svg { color:var(--muted); width:18px; }
 .search-box input { border:0; background:transparent; flex:1; outline:none; font-size:13px; }
 input::placeholder,textarea::placeholder { color:var(--muted); }
+/* Keep the empty search field's insertion point clear, including during IME input. */
+input[type="search"]:focus::placeholder { opacity:0; }
 kbd { font-family:inherit; font-size:11px; color:var(--muted); background:var(--surface); border:1px solid var(--line); padding:2px 6px; border-radius:5px; white-space:nowrap; }
 .search-row #filters-toggle { min-height:40px; font-size:13px; padding:6px 14px; }
 #filters-toggle[aria-expanded=true],#filters-toggle:has(#filter-count:not(:empty)) { background:var(--accent-soft); color:var(--accent); border-color:transparent; }
@@ -464,9 +466,6 @@ progress{width:100%;height:5px;accent-color:var(--accent);margin-top:10px;displa
 
 .card-preview img{position:absolute;inset:0}
 .collection-open{border:0;background:none;text-align:left;color:inherit;padding:0;font:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.similar-item{border:1px solid var(--line);background:var(--surface);border-radius:3px;padding:5px;color:var(--ink);font-size:10px;overflow:hidden}
-.similar-item img{width:100%;height:80px;object-fit:cover}
-.similar-item span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .config-info{max-height:200px;overflow:auto;padding:12px;background:var(--hover);border-radius:3px;font-size:11px;white-space:pre-wrap;overflow-wrap:anywhere}
 #export-tags{min-height:110px}
 .detail-preview .empty-state{min-height:200px;color:#c8d9ce}
@@ -531,7 +530,47 @@ progress{width:100%;height:5px;accent-color:var(--accent);margin-top:10px;displa
 
 }
 
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+/* Animate the artwork inside controls so pointer targets remain stationary. */
+@media (prefers-reduced-motion:no-preference) {
+  :root { --ui-ease:cubic-bezier(.2,.75,.25,1); }
+  .search-box,.rv-search,.rv-filter summary {
+    transition:background-color .16s,border-color .16s,box-shadow .16s;
+  }
+  :is(.search-box,.rv-search) svg { transition:color .16s; }
+  :is(.nav-item,.icon-button,.button,.card-favorite,.rv-jump)>svg {
+    transition:translate .16s var(--ui-ease),scale .16s var(--ui-ease),color .16s;
+  }
+  :is(.nav-item,.icon-button,.button,.card-favorite,.rv-jump):active:not(:disabled,[aria-disabled=true])>svg {
+    scale:.88;
+    transition-duration:.065s;
+  }
+
+  /* Dialog geometry and focus are final from the first frame. Closing is immediate. */
+  :is(.modal,.detail-drawer,.group-browser,#roam-reader)[open],
+  .selection-bar:not([hidden]),.filter-panel:not([hidden]),.rv-filter-fields,.rv-reader-info:not([hidden]) {
+    animation:panel-in .15s var(--ui-ease);
+  }
+  :is(.modal,.detail-drawer,.group-browser,#roam-reader)[open]::backdrop {
+    animation:backdrop-in .16s ease-out;
+  }
+  .toast:not([hidden]),.action-feedback { animation:notice-in .18s var(--ui-ease); }
+  @keyframes panel-in { from { opacity:.5; } }
+  @keyframes backdrop-in { from { opacity:0; } }
+  @keyframes notice-in { from { opacity:.25; translate:0 6px; } }
+}
+@media (hover:hover) and (prefers-reduced-motion:no-preference) {
+  .nav-item:not(.active):hover>svg { translate:2px 0; color:var(--accent); }
+  :is(.type-tab,.rv-nav button) { position:relative; }
+  :is(.type-tab,.rv-nav button):not(.active,[aria-current])::after {
+    content:""; position:absolute; inset:auto 0 -2px; height:2px;
+    background:var(--accent); opacity:.4; transform:scaleX(0); pointer-events:none;
+    transition:transform .18s var(--ui-ease);
+  }
+  :is(.type-tab,.rv-nav button):hover::after { transform:scaleX(1); }
+}
+@media (prefers-reduced-motion:reduce) {
+  :root { --cover-hover-scale:1; }
+  * { animation:none!important; transition:none!important; scroll-behavior:auto!important; }
 }
 
 

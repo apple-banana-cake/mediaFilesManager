@@ -7,6 +7,7 @@ import random
 import threading
 import time
 import unittest
+import wave
 import zipfile
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -18,6 +19,42 @@ from src.web.server import LibraryService, LocalServer
 
 
 class WebTests(unittest.TestCase):
+    def test_extension_setup_only_opens_this_projects_folder(self):
+        route = "/api/extension/setup"
+        folder = paths.APP_DIR / "extension"
+        expected = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        with patch("src.web.server.open_folder") as show:
+            status, data, headers = self.request(route, {})
+            self.assertEqual(status, 200)
+            self.assertEqual(data, dict(directory=str(folder), version=expected["version"]))
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            for forged in ({"X-Library-Token": ""}, {"Origin": "https://example.invalid"}):
+                self.assertEqual(self.request(route, {"open": True}, forged)[0], 403)
+            self.assertEqual(self.request(route, {"open": True, "path": ".."})[0], 400)
+            self.assertEqual(self.request(route, {"open": 1})[0], 400)
+            show.assert_not_called()
+            self.assertEqual(self.post(route, {"open": True}), data)
+            show.assert_called_once_with(folder)
+            show.side_effect = OSError("test")
+            self.assertIn("复制路径", self.request(route, {"open": True})[1]["error"])
+
+    def test_extension_setup_missing_damaged_or_temporary_bundle(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        route = "/api/extension/setup"
+        with TemporaryDirectory() as tmp, patch("src.web.server._APP", Path(tmp).resolve()), \
+                patch("src.web.server.open_folder") as show:
+            self.assertEqual(self.request(route, {})[0], 400)
+            folder = Path(tmp) / "extension"
+            folder.mkdir()
+            manifest = folder / "manifest.json"
+            manifest.write_text("{}", encoding="utf-8")
+            self.assertEqual(self.request(route, {})[0], 400)
+            manifest.write_text('{"version":"2.0"}', encoding="utf-8")
+            self.assertEqual(self.post(route, {}), {"directory": "", "version": "2.0"})
+            self.assertEqual(self.request(route, {"open": True})[0], 400)
+            show.assert_not_called()
+
     def test_guide_assets_and_step_images(self):
         from src.web.server import STATIC
         self.assertEqual(self.request("/scrollbars.css")[1], (paths.APP_DIR / "extension/scrollbars.css").read_bytes())
@@ -90,6 +127,31 @@ class WebTests(unittest.TestCase):
         detail, = self.request("/api/tasks?id=" + tid)[1]["items"]
         self.assertEqual(detail["result"], payload)
         self.assertEqual(self.request("/api/tasks")[1]["items"][0]["result"]["groups"], [large])
+
+    def test_duplicate_tools_pages_filter_removed_and_missing_images(self):
+        mids = []
+        for i in range(65):
+            name = f"test-similar-{i}.png"
+            mids.append(self.db.insert_media(name, "media/"+name, name, "image", 321, 96, 128,
+                                             phash="0" if i < 63 else "ffff"))
+        self.assertEqual(self.request("/api/similar")[1]["comparable_images"], 65)
+        tid = self.post("/api/similar", {"threshold":0})["task_id"]
+        self.assertEqual(self.task(tid)["status"], "completed")
+        url = "/api/similar?id=" + tid
+        first, second = [self.request(url+"&page="+str(p))[1] for p in range(2)]
+        self.assertEqual((first["threshold"],first["count"],first["total"],first["pages"]), (0,2,65,2))
+        self.assertEqual([len(g["items"]) for g in first["groups"]], [60])
+        self.assertEqual([len(g["items"]) for g in second["groups"]], [3,2])
+        self.assertEqual(second["groups"][0]["start"],60)
+        rows = [r for p in (first,second) for g in p["groups"] for r in g["items"]]
+        self.assertCountEqual([r["id"] for r in rows],mids)
+        self.assertNotIn("rel_path",rows[0])
+        self.db.delete_media(mids[-1])
+        self.db.set_missing(mids[:3])
+        updated = self.request(url+"&page=1")[1]
+        self.assertEqual((updated["count"], updated["total"], updated["page"]), (1,60,0))
+        self.assertEqual(self.request("/api/storage/pixels?review=1&id="+tid)[0], 400)
+        self.assertEqual(self.request("/api/similar?id=expired")[0], 400)
 
     def test_cancel_while_peer_holds_library_lock(self):
         from src.library_lock import LibraryLock
@@ -169,10 +231,176 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200, data)
         return data
 
+    def tool_request(self, tool, files=(), *, fails=False, **options):
+        items = [{"bytes": len(f)} if isinstance(f, bytes) else f for f in files]
+        header = json.dumps(dict(tool=tool, inputs=items, options=options)).encode()
+        body = len(header).to_bytes(4, "big") + header + b"".join(f for f in files if isinstance(f, bytes))
+        tid = self.post("/api/tools/run", body)["task_id"]
+        deadline = time.monotonic() + 35
+        while True:
+            task = self.request("/api/tasks?id=" + tid)[1]["items"][0]
+            if task["status"] not in ("queued", "running"):
+                break
+            self.assertLess(time.monotonic(), deadline, task)
+            time.sleep(.04)
+        self.assertEqual(task["status"], "failed" if fails else "completed", task)
+        self.assertFalse(list(self.service.root.glob("input-*")))
+        if not fails:
+            return task["result"], tid
+
+    def test_workshop_pagination_cancellation_and_paths(self):
+        for index in range(42):
+            self.media(label=f"check-{index}")
+        report, tid = self.tool_request("audit")
+        self.assertEqual(report["pages"], 2)
+        self.assertEqual(len(self.request(f"/api/tools/page?id={tid}&page=1")[1]["items"]), 6)
+        self.assertEqual(self.request(f"/api/tools/page?id={tid}&page=2")[0], 400)
+        self.assertNotIn("result", self.request("/api/tasks?summary=1")[1]["items"][0])
+        outside = paths.DATA_DIR / "out-of-scope.png"
+        outside.write_bytes(b"outside")
+        mid = self.db.insert_media(outside.name, paths.to_rel(outside), "bad.png", "image")
+        header = json.dumps(dict(tool="inspect", inputs=[mid])).encode()
+        self.assertEqual(self.request("/api/tools/run", len(header).to_bytes(4, "big") + header)[0], 403)
+        header = json.dumps(dict(tool="inspect", inputs=[{"bytes": 4, "name": "../bad.png"}])).encode()
+        blocker = threading.Event()
+        self.service.pool.submit(blocker.wait, 8)
+        try:
+            ticket = self.post("/api/tools/run", len(header).to_bytes(4, "big") + header + b"temp")
+            self.assertEqual(len(list(self.service.root.glob('input-*'))), 1)
+            self.post("/api/task/cancel", {"id":ticket["task_id"]})
+        finally:
+            blocker.set()
+        self.service.pool.submit(lambda: None).result(8)
+        self.assertEqual(self.service.tasks[ticket["task_id"]]["status"], "cancelled")
+        self.assertFalse(list(self.service.root.glob('input-*')))
+        self.assertEqual(outside.read_bytes(), b"outside")
+
+    def test_workshop_picture_outputs(self):
+        def png(color):
+            buf = io.BytesIO()
+            Image.new("RGB", (123, 85), color).save(buf, "PNG")
+            return buf.getvalue()
+        blue, red = png("blue"), png("red")
+        for tool, files, options, dims in [
+            ("crop", [blue], dict(width=43, y=12), (43, 73)),
+            ("wallpaper", [blue], dict(width=256, height=192), (256, 192)),
+            ("collage", [blue, red], dict(columns=2, edge=128), (264, 128)),
+            ("convertPictures", [blue], dict(format="jpg", edge=90), (90, 62)),
+        ]:
+            with self.subTest(tool=tool):
+                result, tid = self.tool_request(tool, files, **options)
+                with Image.open(io.BytesIO(self.request(result["download"])[1])) as image:
+                    self.assertEqual(image.size, dims)
+        data, _ = self.tool_request("palette", [blue])
+        self.assertEqual(data["swatches"][0][0], "#0000FF")
+        data, _ = self.tool_request("compare", [blue, red])
+        self.assertEqual(len(data["views"]), 3)
+        self.assertIn(["格式", "PNG"], self.tool_request("inspect", [blue])[0]["facts"])
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 6), "red").save(buf, format="GIF", save_all=True, duration=80,
+            append_images=[Image.new("RGB", (4, 6), "green")])
+        for tool, files, expected in [("frames", [buf.getvalue()], 3), ("convertPictures", [blue, red], 2),
+                                       ("split", [blue], 2)]:
+            result, _ = self.tool_request(tool, files)
+            with zipfile.ZipFile(io.BytesIO(self.request(result["download"])[1])) as archive:
+                self.assertEqual(len(archive.namelist()), expected)
+                self.assertIsNone(archive.testzip())
+        self.tool_request("crop", [red], x=200, fails=True)
+        self.tool_request("split", [red], columns=20, rows=100, fails=True)
+        self.tool_request("palette", [b"no image"], fails=True)
+
+    def test_workshop_reports_and_permissions(self):
+        from src.importer import generate_thumbnail, compute_phash
+        ids = []
+        for number in [3, 1]:
+            path = paths.MEDIA_DIR / f"sample{number}.png"
+            Image.new("RGB", (64, 45), "blue").save(path)
+            blob = path.read_bytes()
+            mid = self.db.insert_media(path.name, paths.to_rel(path), path.name, "image", len(blob),
+                                       64, 45, phash=compute_phash(path))
+            generate_thumbnail(path, "image", mid)
+            ids.append(mid)
+        group = self.db.create_group("图片示例", ids)
+        self.db.record_capture_members("example", 3, [(1, ids[0]), (3, ids[1])])
+        self.assertEqual(self.request("/api/tools/picker?tool=lookup&q=sample")[1]["total"], 2)
+        self.assertEqual(self.tool_request("statistics")[0]["stats"]["totals"][0], 2)
+        for tool, files, options in [("colors", [], {"color":"#0000ff"}), ("lookup", [blob], {}),
+                                     ("audit", [], {}), ("gaps", [], {})]:
+            with self.subTest(tool=tool):
+                data, tid = self.tool_request(tool, files, **options)
+                self.assertEqual(data["count"], 2, data)
+                results = self.request("/api/tools/page?id=" + tid)[1]["items"]
+                self.assertEqual(len(results), 2)
+                if tool == "gaps":
+                    self.assertEqual(results[0]["id"], group)
+                    self.assertIn("缺第 2", results[0]["reason"])
+                    self.assertIn("顺序", results[1]["reason"])
+        data, _ = self.tool_request("packageMedia", ids, folder="group", metadata="yes")
+        with zipfile.ZipFile(io.BytesIO(self.request(data["download"])[1])) as archive:
+            self.assertEqual(archive.read("图片示例/001.png"), blob)
+            self.assertEqual(json.loads(archive.read("图片示例/001.png.json"))["标签"], [])
+        self.assertEqual(self.db.get_media(ids[0])["group_id"], group)
+        self.assertEqual(self.request("/api/tools/run", b"******", {"X-Library-Token": "x"})[0], 403)
+        for invalid in [b"", b"\x00\x00\xff\xff{}", b"\0\0\0\2{}"]:
+            self.assertEqual(self.request("/api/tools/run", invalid)[0], 400)
+        for args in [["../invalid"], [{"bytes": 55}], [group], [ids[0], ids[1]]]:
+            body = json.dumps(dict(tool="lookup", inputs=args)).encode()
+            self.assertEqual(self.request("/api/tools/run", len(body).to_bytes(4,"big")+body)[0], 400)
+        self.assertFalse(list(self.service.root.glob("input-*")))
+
+    @unittest.skipUnless(paths.find_tool("ffmpeg") and paths.find_tool("ffprobe"), "requires FFmpeg and ffprobe")
+    def test_workshop_av_outputs(self):
+        import subprocess
+        path = paths.MEDIA_DIR / "tool-av.mp4"
+        subprocess.run([paths.find_tool("ffmpeg"), "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc2=s=160x90:r=20:d=2", "-f", "lavfi", "-i", "sine=duration=2",
+                        "-c:v", "libx264", "-c:a", "aac", str(path)], check=True)
+        data = path.read_bytes()
+        mid = self.db.insert_media(path.name, paths.to_rel(path), path.name, "video", len(data))
+        self.assertTrue(self.tool_request("inspect", [mid])[0]["facts"])
+        for tool, signature in [("soundClip", b"RIFF"), ("videoClip", b"ftyp"), ("makeGif", b"GIF"), ("sheet", b"\xff\xd8")]:
+            with self.subTest(tool=tool):
+                result, _ = self.tool_request(tool, [data], seconds=1, start=.4, fade=.2, rows=1, columns=2, sample=True)
+                content = self.request(result["download"])[1]
+                self.assertIn(signature, content[:16])
+                self.assertGreater(len(content), 512)
+                if tool == 'videoClip' and result.get("sample"):
+                    self.assertIn(b"webm", self.request(result["sample"])[1][:100])
+        self.assertEqual(self.tool_request("videoMatch", [mid, data])[0]["pairs"], [[1, 2, 5]])
+        self.tool_request("videoClip", [mid], start=4, fails=True)
+        self.assertEqual(data, path.read_bytes())
+
     def media(self, label="fixture", content=b"0123456789"):
         target = paths.MEDIA_DIR / (label + ".png")
         target.write_bytes(content)
         return self.db.insert_media(target.name, paths.to_rel(target), target.name, "image", len(content), 100, 70)
+
+    @unittest.skipUnless(paths.find_tool("ffmpeg"), "requires FFmpeg")
+    def test_source_clip_is_bounded_local_audio_and_requires_library_access(self):
+        route = "/api/source-clip"
+        target = paths.MEDIA_DIR / "source-sound.wav"
+        with wave.open(str(target), "wb") as sound:
+            sound.setparams((1, 2, 22050, 0, "NONE", "not compressed"))
+            sound.writeframes(b"\x00\x00" * 22050 + b"\x11\x22" * (22050 * 23))
+        original = target.read_bytes()
+        mid = self.db.insert_media(target.name, paths.to_rel(target), "private.wav", "audio", len(original))
+        body = {"id": mid, "start": 1.5}
+        self.assertEqual(self.request(route, body, {"X-Library-Token": ""})[0], 403)
+        for start, length in [(1.5, 20), (23, 1)]:
+            status, data, headers = self.request(route, {"id": mid, "start": start})
+            self.assertEqual(status, 200, str(data)[:120])
+            self.assertEqual(headers["Content-Type"], "audio/wav")
+            self.assertIn("no-store", headers["Cache-Control"])
+            with wave.open(io.BytesIO(data)) as clip:
+                self.assertEqual(clip.getparams()[:4], (1, 2, 22050, 22050 * length))
+                self.assertEqual(clip.readframes(1), b"\x11\x22")
+        for start in (-1, 30, "3", None, True, 2**31):
+            self.assertEqual(self.request(route, {"id": mid, "start": start})[0], 400)
+        self.assertEqual(self.request(route, {"id": self.media("source-image"), "start": 0})[0], 404)
+        self.assertEqual(self.request(route, {"id": str(target), "start": 0})[0], 400)
+        with patch("src.web.playback.paths.find_tool", return_value=None):
+            self.assertEqual(self.request(route, body)[0], 400)
+        self.assertEqual(target.read_bytes(), original)
 
     def test_reveal_file_uses_library_path_and_checks_request(self):
         route = "/api/reveal-file"

@@ -39,7 +39,7 @@ class TagResults:
         self.pending = {}
         self.lock = Lock()
 
-    def resolve(self, key, refresh, predict, *, validate=None):
+    def resolve(self, key, refresh, predict, *, validate=None, cacheable=None):
         with self.lock:
             pending = self.pending.get(key)
             if pending is None:
@@ -52,7 +52,8 @@ class TagResults:
             return pending.result(), True
         try:
             result = predict()
-            self.storage.put(key,result)
+            if cacheable is None or cacheable(result):
+                self.storage.put(key,result)
             future.set_result(result)
             return result, False
         except BaseException as exc:

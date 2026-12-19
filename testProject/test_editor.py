@@ -293,11 +293,117 @@ os._exit(40)
             self.assertEqual(self.post(route,body),changed)
             self.assertEqual(model.call_count,5)
 
+    def test_ai_rule_modes_persist_reset_and_reject_stale_edits(self):
+        from src.web.ai_rules import RuleBook
+        api="/api/ai/rules"
+        self.addCleanup(self.service.ai_rules.path.unlink,missing_ok=True)
+        first=self.post(api,{})["modes"][0]
+        saved=self.post(api,dict(action="save",id=first["id"],version=first["version"],
+                                rules=dict(first["rules"],common="按鸟类细分")))["modes"][0]
+        self.assertEqual(RuleBook().read()[first["id"]]["common"],"按鸟类细分")
+        self.assertNotEqual(first["version"],saved["version"])
+        self.assertEqual(self.request(api,dict(action="reset",id=first["id"],version=first["version"]))[0],400)
+        self.assertEqual(self.request(api,dict(action="delete",id=first["id"],version=saved["version"]))[0],400)
+        for override in (dict(name=" "),dict(name="均衡"),dict(strategy="invalid"),dict(common="x"*12001)):
+            self.assertEqual(self.request(api,dict(action="create",rules={**first["rules"],"name":"新模式",**override}))[0],400)
+        reset=self.post(api,dict(action="reset",id=first["id"],version=saved["version"]))
+        self.assertEqual(reset["modes"][0],first)
+
+    def test_ai_rule_formats_are_independent_on_wire_and_in_cache(self):
+        api="/api/ai/rules"
+        self.addCleanup(self.service.ai_rules.path.unlink,missing_ok=True)
+        pid=self.service.ai_connections.change(dict(base="https://example.test/v1",model="text"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=pid),True)
+        mode=dict(self.post(api,{})["modes"][0]["rules"],name="鸟类整理",common="COMMON",media="IMAGE",
+                  classify="CLASSIFY",organize="LIBRARY",recheck="RECHECK",naming="NAMING")
+        created=self.post(api,dict(action="create",rules=mode))
+        rule=created["modes"][-1]
+        body=dict(profile_id=pid,mode="tags_only",media_id=self.media(),reuse="auto",current=["001","燕子"],
+                  categories=["鸟类"],rule_id=rule["id"],rule_version=rule["version"])
+        def predict(profile,path,payload=None):
+            if path=="models":
+                return {"data":[dict(id="text",supported_reasoning_efforts=["low","high"])]}
+            messages=payload["input"]
+            self.assertEqual(payload["reasoning"]["effort"],effort)
+            prompt=messages[0]["content"]
+            self.assertTrue(prompt.startswith(preview["classify"]))
+            self.assertNotIn("IMAGE",prompt)
+            self.assertNotIn("LIBRARY",prompt)
+            data=json.loads(messages[1]["content"][0]["text"].split("Input data:\n")[1])
+            if compact:
+                self.assertEqual(data["current"],[[1,"001"],[2,"燕子"]])
+                reply=dict(classifications=[["鸟类",[2],"燕科"]],uncertain=[1])
+            else:
+                self.assertEqual(data["current"],[dict(name=n,category="") for n in body["current"]])
+                reply=dict(suggestions=[dict(action="move",name="燕子",category="鸟类",reason="燕科")],uncertain=["001"])
+            return {"output":[{"content":[{"type":"output_text","text":json.dumps(reply)}]}]}
+        with patch("src.web.ai_api.request",side_effect=predict) as send:
+            for effort in ("high","low"):
+                for compact in (True,False):
+                    preview=self.post(api,dict(action="preview",rules=mode,compact=compact))["prompts"]
+                    args=dict(body,effort=effort,compact=compact)
+                    result=self.post("/api/ai/tag",args)
+                    self.assertFalse(result["reused"])
+                    self.assertEqual([s["name"] for s in result["suggestions"]],["燕子"])
+                    self.assertEqual(result["issues"]["uncertain"],["001"])
+                    self.assertTrue(self.post("/api/ai/tag",args)["reused"])
+            self.assertEqual(send.call_count,5)
+            mode["common"]="CHANGED"
+            newer=self.post(api,dict(action="save",id=rule["id"],version=rule["version"],rules=mode))["modes"][-1]
+            self.assertEqual(self.request("/api/ai/tag",args)[0],400)
+            preview=self.post(api,dict(action="preview",rules=mode,compact=compact))["prompts"]
+            changed=self.post("/api/ai/tag",dict(args,rule_version=newer["version"],completed=result["receipt"]))
+            self.assertFalse(changed["reused"])
+            self.assertNotEqual(result["receipt"],changed["receipt"])
+            self.assertEqual(send.call_count,6)
+        tid=self.db.get_or_create_tag("燕子")
+        reply=dict(suggestions=[dict(action="move",id=tid,category="鸟类",reason="鸟名")])
+        with patch("src.web.ai_api.generate",return_value=json.dumps(reply)) as send:
+            result=self.post("/api/ai/organize-tags",dict(profile_id=pid,ids=[tid],compact=False,rule_id=rule["id"]))
+            self.assertEqual(result["suggestions"][0]["id"],tid)
+            self.assertTrue(send.call_args.kwargs["prefix"].startswith(preview["organize"]))
+            self.assertNotIn("CLASSIFY",send.call_args.kwargs["prefix"])
+            self.assertEqual(json.loads(send.call_args.args[1].split("Input data:\n")[1])["tags"][0]["id"],tid)
+
+    def test_ai_rule_full_format_review_and_single_pass_follow_preview(self):
+        api="/api/ai/rules"
+        self.addCleanup(self.service.ai_rules.path.unlink,missing_ok=True)
+        pid=self.service.ai_connections.change(dict(base="https://example.test/v1",model="vision"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=pid),True)
+        mode=dict(self.post(api,{})["modes"][0]["rules"],name="按名称归类",strategy="review",
+                  classify="只分类已有标签",recheck="请仔细复核",media="逐一找出鸟类",common="不要猜测")
+        rule=self.post(api,dict(action="create",rules=mode))["modes"][-1]
+        uid=self.upload_images(count=1)
+        body=dict(profile_id=pid,upload_id=uid,file=self.service.editor_upload(uid)["items"][0]["file"],
+                  effort="auto_low",compact=False,rule_id=rule["id"],rule_version=rule["version"],
+                  current=["001"],current_categories={"001":""},categories=["编号","鸟类"],vocabulary=["燕子"])
+        move=dict(action="move",name="001",category="编号",reason="编号标签")
+        add=dict(action="add",name="燕子",category="鸟类",reason="尾羽分叉")
+        replies=[dict(suggestions=[],uncertain=["001"]),dict(suggestions=[add]),dict(suggestions=[move])]
+        preview=self.post(api,dict(action="preview",rules=mode,compact=False))["prompts"]
+        with patch("src.web.ai_api.generate",side_effect=list(map(json.dumps,replies))) as model:
+            result=self.post("/api/ai/tag",body)
+            self.assertEqual(result["requests"],3)
+            self.assertCountEqual([s["name"] for s in result["suggestions"]],["燕子","001"])
+            self.assertEqual(result["issues"]["uncertain"],[])
+            for call,stage in zip(model.call_args_list,["classify","media","recheck"]):
+                self.assertTrue(call.kwargs["prefix"].startswith(preview[stage]))
+                self.assertEqual(bool(call.args[2]),stage=="media")
+                data=json.loads(call.args[1].split("Input data:\n")[1])
+                self.assertEqual(data["current"],[dict(name="001",category="")])
+        mode["strategy"]="once"
+        saved=self.post(api,dict(action="save",id=rule["id"],version=rule["version"],rules=mode))["modes"][-1]
+        with patch("src.web.ai_api.generate",return_value=json.dumps(dict(suggestions=[move,add]))) as model:
+            result=self.post("/api/ai/tag",dict(body,rule_version=saved["version"]))
+            self.assertEqual(result["requests"],1)
+            self.assertTrue(model.call_args.kwargs["prefix"].startswith(preview["single"]))
+            self.assertNotIn("请仔细复核",model.call_args.kwargs["prefix"])
+
     def test_ai_economy_uses_known_controls_without_extra_lookup(self):
         pid=self.service.ai_connections.change(dict(base="https://example.test/v1",model="text"))["id"]
         self.addCleanup(self.service.ai_connections.change,dict(id=pid),True)
-        body=dict(profile_id=pid,mode="tags_only",media_id=self.media(),current=["海鸥"],reuse="auto")
-        catalog={"data":[dict(id="text",supported_reasoning_efforts=["high","low"])]}
+        body=dict(profile_id=pid,mode="tags_only",media_id=self.media(),current=["海鸥"],current_categories={"海鸥":"鸟类"},reuse="auto")
+        catalog={"data":[dict(id="text",supported_reasoning_efforts=["none","high","low"])]}
         with patch("src.web.ai_api.request",return_value=catalog) as discover, patch("src.web.ai_api.suggest",return_value=[]) as predict:
             self.post("/api/ai/models",dict(id=pid,usage_model="text"))
             self.post("/api/ai/tag",dict(body,effort="economy"))
@@ -409,6 +515,74 @@ os._exit(40)
             for field in ("title","description"):
                 self.assertFalse(self.post(url,dict(body,media_id=mid,**{field:"新的上下文"}))["reused"])
             decode.assert_not_called()
+
+    def test_ai_economy_text_and_image_then_one_targeted_retry(self):
+        uid=self.upload_images(count=1)
+        pid=self.service.ai_connections.change(dict(base="https://example.test/v1",model="vision"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=pid),True)
+        route="/api/ai/tag"
+        current=["a","b","c","d","e","f"]
+        body=dict(profile_id=pid,upload_id=uid,file=self.service.editor_upload(uid)["items"][0]["file"],
+                  effort="economy",reuse="auto",current=current,current_categories={**dict.fromkeys(current,""),"f":"鸟类"},
+                  categories=["鸟类","颜色"],vocabulary=["g"],tag_categories={"g":""})
+        responses=[
+            dict(classifications=[["鸟类",["1",2],"鸟名"],["颜色",[2],"颜色"]],uncertain=["3"]),
+            dict(add=[1],suggestions=[dict(action="remove",name="e",reason="现标签有误")]),
+            dict(classifications=[["鸟类",[1,2],"物种"]])]
+        calls=[]
+        def predict(profile,prompt,jpeg,**kw):
+            calls.append((json.loads(prompt.split("Input data:\n")[1]),jpeg))
+            profile["token_counts"]["input"]=10
+            if jpeg:
+                profile["token_counts"]["output"]=23
+            return json.dumps(responses[len(calls)-1])
+        with patch("src.web.ai_api.generate",side_effect=predict):
+            result=self.post(route,body)
+            self.assertEqual([bool(jpeg) for _,jpeg in calls],[False,True,False])
+            self.assertEqual(calls[0][0]["current"],[[i,n] for i,n in enumerate(current[:5],1)])
+            self.assertIn(["f","鸟类"],calls[0][0]["examples"])
+            self.assertEqual(calls[2][0]["current"],[[1,"d"],[2,"g"]])
+            self.assertEqual(result["requests"],3)
+            self.assertEqual(result["usage"],dict(input=30,output=23))
+            self.assertEqual(result["reports"],dict(input=3,output=1))
+            self.assertEqual(result["issues"],dict(missing=[],uncertain=["c"],conflicts=["b"],invalid=0))
+            self.assertCountEqual([(s["action"],s["name"]) for s in result["suggestions"]],
+                                  [("add","g"),("remove","e"),("move","a"),("move","d")])
+            self.assertEqual(next(s["category"] for s in result["suggestions"] if s["name"]=="g"),"鸟类")
+            cached=self.post(route,body)
+            self.assertTrue(cached["reused"])
+            self.assertEqual(cached["issues"],result["issues"])
+            self.assertEqual(cached["requests"],0)
+            self.assertEqual(self.post(route,dict(body,completed=result["receipt"]))["unchanged"],True)
+            self.assertEqual(len(calls),3)
+
+    def test_ai_classification_uncertain_conflict_followup_and_failure(self):
+        pid=self.service.ai_connections.change(dict(base="https://example.test/v1",model="text"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=pid),True)
+        route="/api/ai/tag"
+        body=dict(profile_id=pid,mode="tags_only",media_id=self.media(),reuse="auto",
+                  current=["a","b","c"],current_categories={"a":"","b":"","c":""},categories=["鸟类","颜色"])
+        first=json.dumps(dict(classifications=[["鸟类",[1,2],"鸟名"],["颜色",[2],"颜色"]],uncertain=[3]))
+        second=json.dumps(dict(classifications=[["鸟类",[1],"名称"],["颜色",[2],"颜色"]]))
+        with patch("src.web.ai_api.generate",side_effect=[first,first,second]) as model:
+            simple=self.post(route,dict(body,effort="economy"))
+            self.assertEqual(simple["requests"],1)
+            self.assertEqual(len(simple["suggestions"]),1)
+            accurate=self.post(route,dict(body,effort="accurate"))
+            self.assertEqual(accurate["requests"],2)
+            self.assertEqual(len(accurate["suggestions"]),3)
+            self.assertEqual(json.loads(model.call_args.args[1].split("Input data:\n")[1])["current"],[[1,"b"],[2,"c"]])
+        partial=json.dumps(dict(classifications=[["鸟类",[1],"名称"]]))
+        with patch("src.web.ai_api.generate",side_effect=[partial,ValueError("超时"),partial]) as model:
+            failed=self.post(route,dict(body,effort="balanced"))
+            self.assertTrue(failed["issues"]["retry_failed"])
+            self.assertEqual(len(failed["suggestions"]),1)
+            self.assertNotIn("receipt",failed)
+            retry=self.post(route,dict(body,effort="balanced"))
+            self.assertFalse(retry["reused"])
+            self.assertEqual(retry["issues"]["missing"],["c"])
+            self.assertEqual(model.call_count,3)  # Keep the valid first pass and retry just the missing IDs.
+            self.assertEqual(json.loads(model.call_args.args[1].split("Input data:\n")[1])["current"],[[1,"b"],[2,"c"]])
 
     def test_ai_staged_preview_and_failure_leave_import_untouched(self):
         uid=self.upload_images(count=1)

@@ -1,4 +1,4 @@
-"use strict";
+import {swipePictures} from '/phone-ui.js';
 const $=id=>document.getElementById(id);
 let online=false, state, scope, tags, offset=0, version=0, lastGrid, pending=false;
 const tell=value=>{$('feedback').textContent=value?.message || value || ''};
@@ -19,15 +19,77 @@ function button(label,handler,cls='') {
 }
 function status(connected,text) {
   online=connected;
+  $('checkUpdate').hidden=!online;
   $('status').textContent=text;
   $('light').classList.toggle('on',online);
   $('enter').textContent=connected?'进入媒体库':'连接电脑';
 }
+let update, enterLater=false, awaitingPermission=false, accessResult;
+async function checkUpdate(automatic=false) {
+  if($('install').disabled)return false;
+  $('checkUpdate').disabled=true;
+  $('update').hidden=true;
+  $('installState').textContent='';
+  update=null;
+  try {
+    const result=await api('/phone/update',{});
+    if(!result.available || result.code<=result.currentCode) {
+      if(!automatic)tell(result.code?'当前版本 '+result.current+'，电脑上没有更新版本。':'电脑上暂无手机安装包。');
+      return false;
+    }
+    update=result;
+    $('updateTitle').textContent='发现新版 '+result.version;
+    $('version').textContent='本机 '+result.current+' · '+(result.size/1048576).toFixed(1)+' MB · 从已配对电脑下载';
+    $('update').hidden=false;
+    return true;
+  } catch(e) {
+    // Older computers may not offer APK distribution. Keep the library usable.
+    if(!automatic)tell('无法检查更新，请确认电脑端支持手机更新并已连接。'+e.message);
+    return false;
+  } finally { $('checkUpdate').disabled=false; }
+}
+click('checkUpdate',async()=>{
+  tell('');
+  enterLater=false;
+  await checkUpdate();
+});
+click('later',()=>{
+  awaitingPermission=false;
+  $('update').hidden=true;
+  if(enterLater)location.replace('/');
+});
+async function install() {
+  if(!update || $('install').disabled)return;
+  awaitingPermission=false;
+  accessResult=undefined;
+  $('install').disabled=$('later').disabled=$('enter').disabled=$('change').disabled=true;
+  $('installState').textContent='正在下载并核对安装包，请保持应用在前台。';
+  try {
+    const result=await api('/phone/install',{sha256:update.sha256});
+    awaitingPermission=!!result.permission;
+    $('installState').textContent=awaitingPermission?'请在系统设置允许此应用安装更新，返回后继续。':'请在系统安装界面确认更新。取消后可重新下载。';
+  } catch(e) {
+    $('installState').textContent=e.message;
+  } finally {
+    $('install').disabled=$('later').disabled=$('enter').disabled=$('change').disabled=false;
+    if(awaitingPermission && accessResult!==undefined)window.phoneInstallAccess(accessResult);
+  }
+}
+click('install',install);
+window.phoneInstallAccess=allowed=>{
+  // WebView may pause before the permission response is delivered to fetch.
+  if($('install').disabled){accessResult=allowed;return;}
+  if(!awaitingPermission || $('update').hidden)return;
+  awaitingPermission=false;
+  if(allowed)install();
+  else $('installState').textContent='没有安装权限，已取消更新。仍可使用当前版本。';
+};
 async function connect(enter=true,body={}) {
   if(pending)return;
   if(!state?.paired && !body.code){$('pair').hidden=false;$('address').focus();return;}
   pending=true;
   $('enter').disabled=true;
+  $('update').hidden=true;
   status(false,'正在验证电脑…');
   tell('');
   try {
@@ -35,7 +97,8 @@ async function connect(enter=true,body={}) {
     $('code').value='';
     $('pair').hidden=true;
     status(true,'已安全连接');
-    if(enter) location.replace('/');
+    enterLater=enter;
+    if(!await checkUpdate(true) && enter) location.replace('/');
     else await refresh();
   } catch(e) {
     status(false,'当前离线');tell(e);
@@ -44,6 +107,7 @@ async function connect(enter=true,body={}) {
 }
 function showDrafts() {
   $('count').textContent=state.drafts.length+' 批';
+  $('localInfo').textContent=state.drafts.length?'点名称继续编辑，也可以传给电脑。原件会保留。':'从上方相册或文件选择，离线也可以暂存。';
   $('drafts').replaceChildren();
   for (const d of state.drafts) {
     const row=document.createElement('div'); row.className='batch';
@@ -118,25 +182,46 @@ click('fetchWork',async()=>{
   }finally{submitting=false;}
 });
 window.phoneShared=()=>refresh().catch(tell);
-function open(item) {
+let pageItems=[], viewing=-1, moving=false;
+function open(index) {
+  const item=pageItems[index];
+  if(!item)return;
+  viewing=offset+index;
+  $('position').textContent=(viewing+1)+' / '+state.count;
+  $('previousItem').disabled=viewing===0;
+  $('nextItem').disabled=viewing+1>=state.count;
   const kind=item.kind, tag=kind==='audio'||kind==='video'?kind:'img';
   const player=document.createElement(tag);
   player.src='/phone/file/'+item.id;
   if(tag!=='img'){player.controls=true;player.autoplay=true;}
-  player.onerror=()=>{$('viewer').querySelector('p').textContent='此设备无法播放该格式 · '+item.name};
-  $('viewer').querySelector('div').replaceChildren(player);
+  player.onerror=()=>{if(player.isConnected)$('viewer').querySelector('p').textContent='此设备无法播放该格式 · '+item.name};
+  $('stage').replaceChildren(player);
   $('viewer').querySelector('p').textContent=item.name;
-  $('viewer').showModal();
+  if(!$('viewer').open)$('viewer').showModal();
 }
+async function step(delta) {
+  const next=viewing+delta;
+  if(moving || next<0 || next>=state.count)return;
+  moving=true;
+  try {
+    offset=Math.floor(next/60)*60;
+    await grid();
+    if($('viewer').open)open(next-offset);
+  } finally {moving=false;}
+}
+click('previousItem',()=>step(-1));
+click('nextItem',()=>step(1));
+swipePictures($('stage'),'img',delta=>step(delta).catch(tell));
 async function grid() {
   if(offset>=state.count)offset=0;
   const key=[offset,state.count,state.size,state.message].join();
   if(key===lastGrid)return;
   const {items}=await api('/phone/page?offset='+offset);
+  pageItems=items;
   lastGrid=key;
   $('grid').replaceChildren();
-  for(const item of items) {
-    const b=button(item.name,()=>open(item)), img=document.createElement('img');
+  for(const [index,item] of items.entries()) {
+    const b=button(item.name,()=>open(index)), img=document.createElement('img');
     img.alt=item.kind==='audio'?'音频':'离线媒体';img.loading='lazy';
     img.src='/phone/thumb/'+item.id;
     b.prepend(img);$('grid').append(b);
@@ -172,7 +257,7 @@ function chips() {
   }
 }
 async function find() {
-  const n=++version,kind=$('kind').value,keyword=$('keyword').value.trim();
+  const n=++version,kind=$('kind').querySelector('[aria-pressed=true]').dataset.kind,keyword=$('keyword').value.trim();
   $('matches').replaceChildren();
   if(!online)return;
   let rows;
@@ -191,7 +276,9 @@ async function find() {
   }
   if(!$('matches').children.length)$('matches').textContent='没有其他匹配项';
 }
-click('enter',()=>connect(true));
+click('enter',()=>online && update ? location.replace('/') : connect(true));
+click('linkJump',()=>{$('inbox').scrollIntoView();$('work').focus({preventScroll:true});});
+click('offlineJump',()=>$('offline').scrollIntoView());
 click('change',()=>{$('pair').hidden=!$('pair').hidden;});
 $('pair').onsubmit=e=>{e.preventDefault();connect(!$('work').value,{address:$('address').value,code:$('code').value})};
 click('forget',async()=>{
@@ -211,15 +298,32 @@ click('configure',async()=>{
   $('favorites').checked=!!scope.favorites;$('all').checked=!!scope.all;
   $('scope').hidden=false;chips();await find();
 });
-let searchTimer;
-$('keyword').oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>find().catch(tell),250)};
-$('kind').onchange=()=>find().catch(tell);
-$('scope').onsubmit=async e=>{
+let searchTimer,composing=false;
+function filterOffline() {
+  clearTimeout(searchTimer);
+  if(!composing)searchTimer=setTimeout(()=>find().catch(tell),250);
+}
+$('keyword').addEventListener('compositionstart',()=>{composing=true;clearTimeout(searchTimer)});
+$('keyword').addEventListener('compositionend',()=>{composing=false;filterOffline()});
+$('keyword').oninput=filterOffline;
+$('kind').onclick=e=>{
+  const choice=e.target.closest('[data-kind]');
+  if(!choice)return;
+  for(const button of $('kind').children)button.setAttribute('aria-pressed',String(button===choice));
+  clearTimeout(searchTimer);
+  find().catch(tell);
+};
+$('scope').onsubmit=e=>{
   e.preventDefault();
+  if(composing)return;
+  clearTimeout(searchTimer);
+  find().catch(tell);
+};
+click('saveScope',async()=>{
   scope.all=$('all').checked;scope.favorites=$('favorites').checked;
   if(scope.all&&!confirm('保存全部媒体会占用较多手机空间，继续？'))return;
   try {await api('/phone/scope',scope);$('scope').hidden=true;await refresh();}catch(e){tell(e)}
-};
+});
 click('cancel',()=>{$('scope').hidden=true});
 click('sync',async()=>{await api('/phone/sync',{});await refresh()});
 click('clear',async()=>{
@@ -229,7 +333,7 @@ click('clear',async()=>{
 click('prev',()=>{offset-=60;return grid()});
 click('next',()=>{offset+=60;return grid()});
 click('close',()=>$('viewer').close());
-$('viewer').onclose=()=>{$('viewer').querySelector('div').replaceChildren()};
+$('viewer').onclose=()=>{$('stage').replaceChildren();viewing=-1;};
 (async()=>{
   await refresh();
   if(state.paired) await connect(!location.hash && !state.shared);

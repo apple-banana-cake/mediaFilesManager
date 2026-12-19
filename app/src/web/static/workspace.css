@@ -3,15 +3,22 @@ input, select, textarea { border-radius: var(--radius); }
 input[type="search"] { appearance: none; -webkit-appearance: none; }
 input { caret-color: var(--ink); }
 input:-webkit-autofill { -webkit-box-shadow: 0 0 0 1000px var(--surface) inset; -webkit-text-fill-color: var(--ink); }
-.search-box, .search-box input { border-radius: var(--radius); }
-.search-box input, .search-box input:focus-visible {
+.search-box { border-radius: var(--radius); }
+/* Keep one focus ring on the outer frame of each search control. */
+:is(.search-box,.rv-search) input, :is(.search-box,.rv-search) input:focus-visible {
   color: var(--ink); background: transparent; outline: none; box-shadow: none;
+  border-radius:0;
 }
-.search-box:focus-within,.rv-search:focus-within {
+:is(.search-box,.rv-search):focus-within {
   background:var(--surface); border-color:var(--accent);
   box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 10%,transparent);
 }
-body .search-box #search { padding:0; }
+:is(.search-box,.rv-search):focus-within svg { color:var(--accent); }
+@media (forced-colors:active) {
+  :is(.search-box,.rv-search):focus-within { outline:1px solid Highlight; }
+  :is(.search-box,.rv-search) input:focus-visible { outline:none !important; }
+}
+body .search-box #search { padding:2px 3px; }
 .nav-item, .button, .icon-button, .author-card, .tag-chip, .folder-row,
 .cover-option, .avatar, .card-favorite, .empty-symbol { border-radius: var(--radius); }
 .panel,.filter-panel,.selection-bar,.modal,.media-card,.taxonomy-layout { border-radius:var(--media-radius); }
@@ -67,9 +74,24 @@ body[data-page="settings"] .settings-panel { min-width: 0; margin: 0; padding: 1
 .pref-volume output { width:4ch; text-align:right; font-variant-numeric:tabular-nums; }
 .settings-panel label:has(input:disabled) { opacity:.5; }
 body[data-page="settings"] .pref-row p.hint { flex-basis:100%; margin:0; line-height:1.5; overflow-wrap:anywhere; }
-.extension-guide { padding:8px 0; border-top:1px solid var(--line); font-size:12px; }
-.extension-guide summary { cursor:pointer; }
-.extension-guide ol { padding-left:20px; line-height:1.7; }
+.chrome-pairing.panel { width:min(600px, calc(100% - 32px)); margin:clamp(16px, 8vh, 80px) auto; }
+.chrome-pairing .extension-guide { margin-top:16px; }
+.extension-guide { padding:4px 0; border-top:1px solid var(--line); font-size:12px; }
+.extension-guide summary { cursor:pointer; padding:8px 0; font-size:13px; color:var(--accent); font-weight:600; }
+.extension-guide summary span,.extension-version { margin-left:6px; font-size:12px; font-weight:400; color:var(--muted); }
+.extension-steps { display:grid; gap:14px; padding:8px 0 4px; }
+.extension-steps section { min-width:0; }
+.extension-steps h3 { font-size:13px; margin:0 0 8px; }
+body:not(.browsing) .extension-steps section p { margin:6px 0 0; line-height:1.6; overflow-wrap:anywhere; }
+.extension-steps code { display:block; padding:8px 10px; border-radius:6px; color:var(--ink); font:13px/1.45 Consolas,monospace; background:var(--bg); overflow-wrap:anywhere; user-select:all; }
+.extension-address,.extension-actions,.extension-steps footer { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+.extension-address code { flex:auto; }
+.extension-actions { margin-top:8px; }
+.extension-steps .extension-state { color:var(--accent); }
+.extension-state:empty { display:none; }
+.extension-steps footer { border-top:1px solid var(--line); padding-top:10px; gap:8px 16px; }
+.extension-steps footer a:last-child { margin-left:auto; color:var(--muted); }
+.extension-steps a:hover { text-decoration:underline; }
 @media(max-width:520px){.pref-row{grid-template-columns:1fr}.pref-row>span{font-weight:600}.settings-panel header{gap:8px}}
 body:not(.browsing) .author-grid { display: flex; flex-direction: column; gap: 0; border: 1px solid var(--line); background: var(--surface); }
 body:not(.browsing) .author-card { display: flex; align-items: center; gap: 14px; padding: 10px 14px; border: 0; border-bottom: 1px solid var(--line); }

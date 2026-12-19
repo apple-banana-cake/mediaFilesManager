@@ -2,7 +2,7 @@ import {createImportWorkspace} from '/import-workspace.js';
 import {askConfirmation, readResponse} from '/dialog.js';
 import {startTagReview} from '/tag-review.js';
 import {explain, installButtonFeedback, setTagWriteLock} from '/button-feedback.js';
-import {tagMark, publishedText, observeCategoryColors, helpTip, HELP} from '/media-meta.js';
+import {tagMark, publishedText, observeCategoryColors, helpTip} from '/media-meta.js';
 import {createEditor} from "/editor.js";
 import {linkList} from "/links.js";
 import {createAuthorBrowser} from "/authors.js";
@@ -19,12 +19,22 @@ import {addPlaybackOptions, playbackKind, previewMarkup} from "/playback.js";
 import {installDesktopPlayback} from "/desktop-playback.js";
 import {createImageViewer} from "/image-viewer.js";
 import {renderSettings} from "/settings-page.js";
+import {createSourceSearch} from "/source-search.js";
+import {tools, renderTools, renderDuplicates} from "/tools.js";
+import {catalog} from "/tool-catalog.js";
+import {renderWorkshop} from "/workshop.js";
+import {installPhoneUI} from "/phone-ui.js";
 "use strict";
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const hint = (label, topic, text) => helpTip(label, topic, esc, text);
 const icons = {
+  stats: '<path d="M4 3v17h17M9 16v-5m5 5V5m5 11V8"/>',
+  compare: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M12 2v20M6 9h3m6 6h3"/>',
+  colors: '<path d="M12 3a9 9 0 0 0 0 18c5 0-2-6 3-6h2a4 4 0 0 0 4-4c0-4-4-8-9-8Z"/><circle cx="7" cy="12" r=".8"/><circle cx="10" cy="8" r=".8"/><circle cx="15" cy="8" r=".8"/>',
+  crop: '<path d="M6 3v13a2 2 0 0 0 2 2h13M3 6h13a2 2 0 0 1 2 2v13"/>',
+  split: '<path d="M12 3v2m0 3v2m0 3v2m0 3v3M8 5H3v14h5M16 5h5v14h-5"/>',
   library: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
   browse: '<circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5Z"/>',
   authors: '<circle cx="9" cy="8" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3M17 5a3 3 0 0 1 0 6M18 15a5 5 0 0 1 3 4v2"/>',
@@ -41,6 +51,9 @@ const icons = {
   audio: '<path d="M9 18V5l11-2v13M9 8l11-2"/><ellipse cx="6" cy="18" rx="3" ry="3"/><ellipse cx="17" cy="16" rx="3" ry="3"/>',
   group: '<rect x="3" y="7" width="14" height="14" rx="2"/><path d="M7 3h14v14M8 12h4M10 10v4"/>',
   search: '<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>',
+  tools: '<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 12h18M8 11v3m8-3v3"/>',
+  duplicates: '<rect x="7" y="3" width="14" height="14" rx="2"/><path d="M3 8v11a2 2 0 0 0 2 2h11M7 14l4-4 3 3 2-2 5 5"/><circle cx="16" cy="7" r="1"/>',
+  source: '<path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3"/><circle cx="12" cy="12" r="5"/><path d="m16 16 5 5"/>',
   filter: '<path d="M3 7h3m4 0h11M3 17h11m4 0h3"/><circle cx="8" cy="7" r="2.2"/><circle cx="16" cy="17" r="2.2"/>',
   add: '<path d="M5 12h14M12 5v14"/>',
   help: '<circle cx="12" cy="12" r="9"/><path d="M9.4 9a2.65 2.65 0 1 1 4.1 2.2c-1 .63-1.5 1.1-1.5 2.3M12 16.8v.1"/>',
@@ -56,7 +69,8 @@ const icons = {
 };
 const icon = key => `<svg viewBox="0 0 24 24" aria-hidden="true">${Object.hasOwn(icons, key) ? icons[key] : icons.other}</svg>`;
 const labels = {
-  library: "媒体库", roam: "漫游", browse: "漫游", authors: "发布者", manage: "标签",
+  library: "媒体库", roam: "漫游", browse: "漫游", tools: "工具", authors: "发布者", manage: "标签",
+  ...Object.fromEntries(Object.entries(tools).map(([key, tool]) => [key, tool.name])),
   "tag-review": "AI 标签整理", tasks: "任务", archives: "恢复", settings: "设置"
 };
 const types = {image: "图片", animation: "动图", video: "视频", audio: "音频", group: "组"};
@@ -68,10 +82,17 @@ const S = {
 const authorOrigins = [];
 let replayingEdit = false;
 let toastTimer, searchTimer, lastHash = location.hash, modalCleanup = null, modalSave = null, pollTimer, pollSettings;
+let pollTools, workshop;
+function leaveWorkshop() {
+  if (!workshop) return;
+  workshop.close();
+  workshop = pollTools = null;
+  delete document.body.dataset.workshop;
+}
 
 function toast(message, error = false) {
   const node = $('#toast');
-  const parent = document.querySelector('#action-confirm[open]') || document.querySelector('#modal[open]') || [...document.querySelectorAll('dialog[open]')].at(-1) || document.body;
+  const parent = document.querySelector('#action-confirm[open]') || document.querySelector('#modal[open]') || [...document.querySelectorAll('dialog[open]:not(.select-popup)')].at(-1) || document.body;
   if (node.parentElement !== parent) parent.append(node);
   clearTimeout(toastTimer);
   node.textContent = message;
@@ -87,6 +108,11 @@ document.addEventListener('close', e => {
 const androidPage = navigator.userAgent.includes('MediaFilesManagerAndroid/');
 if (androidPage) {
   document.documentElement.classList.add('android');
+  window.phoneCloseChoices = () => {
+    if (!document.querySelector('.select-popup')) return false;
+    closeControls();
+    return true;
+  };
   const menu = document.createElement('dialog');
   menu.id = 'phone-menu';
   menu.setAttribute('aria-label', '媒体库菜单');
@@ -98,19 +124,25 @@ if (androidPage) {
     '<div class="phone-history"><button class="button" id="phone-undo" disabled>撤销</button><button class="button" id="phone-redo" disabled>重做</button></div>');
   menu.append(sidebar);
   document.body.append(menu);
-  $('.topbar').insertAdjacentHTML('afterbegin','<button class="button" id="phone-open" aria-haspopup="dialog">☰ 菜单</button>');
+  $('.topbar').insertAdjacentHTML('afterbegin','<button class="icon-button" id="phone-open" aria-label="菜单" aria-haspopup="dialog">'+icon('list')+'</button>');
   $('#phone-open').onclick = () => menu.showModal();
   menu.addEventListener('click', event => {
     if (event.target === menu || event.target.closest('button')) menu.close();
   },true);
   for (const key of ['undo','redo']) $('#phone-'+key).onclick = () => applyEditHistory(key);
-  $('#help').insertAdjacentHTML('beforebegin', '<a href="/phone.html#home" class="button">本机</a>');
+  installPhoneUI({icon, select, state:S, navigate, home:async () => {
+    if (!await clean()) return;
+    await importEditor.flush();
+    location.href='/phone.html#home';
+  }, toast});
   window.phoneShared = () => {
     if (!editor.active && !S.dirty && !S.modalDirty && !document.querySelector('dialog[open]'))
       location.href='/phone.html#inbox';
     else toast('分享链接已保留，请在结束编辑后打开「本机」。');
   };
   $('#help').target = '_self';
+  $('#help').title = '使用帮助';
+  $('#help').setAttribute('aria-label','使用帮助');
   window.phonePicked = async id => {
     if (importEditor.active) importEditor.add([{id, name:'手机暂存'}]);
     else if (editor.active) toast('已暂存在手机，结束编辑后可从「本机」继续。');
@@ -280,7 +312,7 @@ function empty(symbol, heading, body, action = "") {
 
 const buttonHelp = {
   'export-config': 'backupConfig', 'export-media': 'exportMedia',
-  'export-json': 'exportJSON', scan: 'pathScan', similar: 'similar',
+  'export-json': 'exportJSON', scan: 'pathScan',
   'rebuild-thumbs': 'thumbnails', 'config-import': 'restoreConfig'
 };
 
@@ -309,8 +341,18 @@ function applyTheme(theme) {
 
 function renderNavigation() {
   $("#demo-badge").hidden = !S.meta.demo;
-  $("#navigation").innerHTML = Object.entries(labels).filter(([key]) => key !== 'browse' && key !== 'tag-review').map(([key, label]) => {
-    const active = (S.route === key && !(key === 'library' && S.spec.collection)) || (key === 'roam' && S.route === 'browse');
+  const inTool = Object.hasOwn(tools, S.route);
+  if (androidPage) {
+    const active = inTool ? 'tools' : S.route==='browse' ? 'roam' : S.route;
+    for (const tab of $$('#phone-nav [data-route]')) {
+      if (tab.dataset.route===active) tab.setAttribute('aria-current','page');
+      else tab.removeAttribute('aria-current');
+    }
+  }
+  $('#tools-back').hidden = !inTool;
+  $("#navigation").innerHTML = Object.entries(labels).filter(([key]) => key !== 'browse' && key !== 'tag-review' && !Object.hasOwn(tools, key)).map(([key, label]) => {
+    const active = (S.route === key && !(key === 'library' && S.spec.collection)) ||
+      (key === 'roam' && S.route === 'browse') || (key === 'tools' && inTool);
     return `<button class="nav-item ${active ? "active" : ""}" data-route="${key}" title="${label}" ${active ? 'aria-current="page"' : ""}>${icon(key === "manage" ? "tags" : key === "roam" ? "browse" : key)}<span class="nav-text">${label}</span>${key === "library" ? `<span class="nav-count">${Object.values(S.meta.stats).reduce((total, entry) => total + entry.count, 0)}</span>` : ""}</button>`;
   }).join("");
   const builtins = [["favorites", "我的收藏", "favorite"], ["recent", "最近导入", "recent"], ["untagged", "尚未分类", "folder"], ["unauthored", "未标记发布者", "person"], ["missing", "文件待检索", "missing"]];
@@ -432,6 +474,8 @@ async function routePage() {
   if (!S.meta) return;
   if (S.route === 'settings') await settingsWrites;
   const requestedHash = location.hash;
+  if (sourceSearch.active && requestedHash !== lastHash &&
+      (sourceSearch.dialogOpen || requestedHash.split('?')[0] !== '#source')) sourceSearch.close();
   if (requestedHash.startsWith('#tag-review') && !reviewSession) {
     location.replace('#manage');
     return;
@@ -459,6 +503,7 @@ async function routePage() {
       return;
     }
     if (editor.active && !await leaveEditor(true)) return;
+    leaveWorkshop();
     S.dirty = false;
     S.modalDirty = false;
     lastHash = location.hash;
@@ -551,6 +596,8 @@ async function routePage() {
   document.body.classList.remove("browsing");
   S.load++;
   S.route = Object.hasOwn(labels, route) ? route : "library";
+  leaveWorkshop();
+  pollTools = null;
   S.spec = spec;
   S.page = Math.max(0, parseInt(params.get("page")) || 0);
   S.sort = params.get("sort") || "newest";
@@ -568,18 +615,21 @@ async function routePage() {
   if (S.route === 'browse') $("#page-title").textContent = '全部作品';
 
   document.body.dataset.page = S.route;
+  if (S.route==='tools' || Object.hasOwn(tools,S.route)) window.scrollTo(0,0);
   if (S.route !== 'authors') authorBrowser.hide();
   renderNavigation();
   if (library) {
     syncFilters();
     await loadMedia(true, sharedPage);
-    await roamHome.resumePending();
   }
   else if (roaming) {
     await roamHome.render(S.spec, S.page, reader.position());
-    await roamHome.resumePending();
   }
   else if (route !== 'tag-review') await renderOther();
+  // A quick resume can change the hash before the previous render finishes.
+  // Only the destination page may open the reader.
+  if (S.key !== key || location.hash !== requestedHash) return;
+  if (library || roaming) await roamHome.resumePending();
   if (S.key !== key) return;
   if (S.searchFocus && library && [document.body, $("#search")].includes(document.activeElement)) {
     const input = $("#search");
@@ -737,6 +787,11 @@ function updateSelection() {
   const count = S.selected.size;
   $("#selection-bar").hidden = !count;
   $("#selection-count").textContent = `已选 ${count} 项`;
+  if (androidPage) {
+    const compare = $('#phone-compare');
+    const pictures = S.items.filter(row => S.selected.has(row.id) && row.media_type==='image' && !row.missing);
+    compare.hidden = count!==2 || pictures.length!==2;
+  }
   $("#select-all").checked = !!S.items.length && count === S.items.length;
   $("#select-all").indeterminate = !!count && count < S.items.length;
   $("#group-selected").disabled = $("#add-to-group").disabled = S.items.some(r => S.selected.has(r.id) && r.media_type === "group");
@@ -768,6 +823,7 @@ async function refreshed(message = "已保存") {
   else if (S.route === 'roam') {
     if (!reader.active) await roamHome.render(S.spec, S.page, reader.position());
   }
+  else if (workshop) await workshop.refresh();
   else await renderOther();
   if (message) toast(message);
 }
@@ -777,7 +833,9 @@ function openItem(id) {
 }
 
 function adjacentDetailId(direction) {
-  const ids = groupBrowser.id ? groupBrowser.visibleMemberIds : S.items.map(row => row.id);
+  const ids = groupBrowser.id ? groupBrowser.visibleMemberIds : S.route === 'duplicates'
+    ? $$('.check-preview[data-open]').map(el => Number(el.dataset.open))
+    : workshop ? $$('.work-results [data-open]').map(el => Number(el.dataset.open)) : S.items.map(row => row.id);
   const index = ids.indexOf(S.detail?.id);
   return index >= 0 ? ids[index + direction] : undefined;
 }
@@ -810,8 +868,9 @@ function detailPreviewMarkup(row, id) {
   return `<div class="empty-state">${icon("other")}</div>`;
 }
 
-function detailHeader() {
-  return `<div class="detail-header"><span>媒体详情</span><div>` +
+function detailHeader(id) {
+  return `<div class="detail-header"><span>媒体详情</span><div class="detail-navigation">` +
+    `<button type="button" class="button subtle" data-action="find-source" data-id="${id}">${icon('source')}找来源</button>` +
     `<button class="icon-button" data-action="detail-prev" data-page-step="-1" aria-label="上一项">←</button>` +
     `<button class="icon-button" data-action="detail-next" data-page-step="1" aria-label="下一项">→</button>` +
     `<button class="icon-button" data-action="detail-close" aria-label="关闭详情">×</button></div></div>`;
@@ -881,7 +940,7 @@ async function openDetail(id, forceInfo = false) {
   const lossy = row.lossy_size > 0 && !row.lossy_pending;
   const revealFolder = androidPage ? button("离线保存", "phone-save") : button("打开所在文件夹", "reveal-file");
   $("#detail-content").innerHTML =
-    detailHeader() +
+    detailHeader(id) +
     `<div class="detail-preview">${preview}</div>` +
     `<div class="detail-body"><h2>${esc(title(row))}</h2>` +
     detailActions(row, id, lossy, revealFolder) +
@@ -1069,7 +1128,8 @@ async function addSelectedToGroup() {
   await results();
 }
 
-function remove(mids) {
+function remove(mids, {names = [], wholeGroup = false} = {}) {
+  if (!mids.length) return;
   const selected = new Set(mids);
   const includesGroup = [S.detail, ...S.items].some(row => row?.media_type === 'group' && selected.has(row.id));
   const trash = includesGroup ? '' : '<option value="trash">媒体文件送入系统回收站</option>';
@@ -1078,10 +1138,24 @@ function remove(mids) {
   modal(
     '移除所选媒体',
     `<p class="hint">将移除 ${mids.length} 项记录，并保存可恢复的标记与关系。</p>
+    ${wholeGroup ? '<p class="check-warning">有一组图片已全部选中，移除后这组将没有保留项。请核对选择。</p>' : ''}
+    ${names.length ? '<ul class="check-remove-list">' + names.map(name=>`<li>${esc(name)}</li>`).join('') + '</ul>' : ''}
     <label class="field">处理方式<select id="remove-mode">${trash}<option value="record">仅移除记录，保留媒体文件</option></select></label>
     <p class="hint">${hint}</p>`,
     async () => {
-      await api('/api/remove', {ids: mids, trash: $('#remove-mode').value === 'trash'});
+      try {
+        await api('/api/remove', {ids: mids, trash: $('#remove-mode').value === 'trash'});
+      } catch (error) {
+        // A recycle-bin operation can fail after earlier items were archived.
+        if (names.length && S.route === 'duplicates') {
+          S.modalDirty = false;
+          closeModal(false);
+          await refreshed('');
+          toast('未全部移除，请核对剩余图片。' + error.message, true);
+          return;
+        }
+        throw error;
+      }
       S.modalDirty = false;
       closeModal(false);
       closeDetail(false);
@@ -1204,7 +1278,19 @@ async function receiveFiles(files, config) {
 
 async function renderOther() {
   const view = $('#other-view');
-  if (S.route === 'authors') {
+  if (S.route === 'tools' || S.route === 'duplicates') {
+    const render = S.route === 'tools' ? renderTools : renderDuplicates;
+    pollTools = render(view, {spec:S.spec, page:S.page, api, hint, icon, esc, size,
+      androidPage, navigate, remove, pollTasks, toast, prefs:S.meta.settings});
+    await pollTools(S.tasks);
+  } else if (Object.hasOwn(catalog,S.route)) {
+    document.body.dataset.workshop = '';
+    workshop = renderWorkshop(view, S.route, {api, hint, icon, esc, size, navigate, toast, pollTasks, upload, androidPage, openEditor, spec:S.spec});
+    pollTools = workshop.poll;
+    await pollTools(S.tasks);
+  } else if (S.route === 'source') {
+    sourceSearch.page(view);
+  } else if (S.route === 'authors') {
     await authorBrowser.render({spec: S.spec, page: S.page});
   } else if (S.route === 'manage') {
     tagManager.render();
@@ -1263,7 +1349,8 @@ function renderTasks() {
       ${!t.read_only && ['queued', 'running'].includes(t.status) ? button('取消', 'cancel-task', id) : ''}
       ${t.retryable ? button('重试剩余文件', 'retry-task', id) : ''}
       ${t.download ? `<a class="button" href="${esc(t.download)}">下载结果</a>` : ''}
-      ${t.pixel_count && !androidPage ? button('查看结果', 'pixel-results', id) : ''}
+      ${!t.read_only && Object.hasOwn(catalog,t.tool) ? button('打开工具','work-result',id+' data-tool="'+t.tool+'"') : ''}
+      ${t.pixel_count && !t.read_only ? button('查看结果', 'pixel-results', id) : ''}
       ${Number.isInteger(t.group_count) ? button('查看结果', 'similar-results', id) : ''}</article>`;
   }
 
@@ -1351,10 +1438,11 @@ async function pollTasks() {
         await loadMedia(true, false, !playbackChanged);
       } else if (S.route === 'roam') await roamHome.render(S.spec, S.page, reader.position());
       else if (S.route === 'settings') S.meta.settings = pollSettings('library', meta.settings);
-      else if (['archives', 'authors', 'manage'].includes(S.route)) await renderOther();
+      else if (['archives', 'authors', 'manage', 'duplicates'].includes(S.route)) await renderOther();
     }
     pollErrors.delete('tasks');
     if (S.route === 'settings' && !editor.active) pollSettings?.('tasks', S.tasks);
+    if (!editor.active) await pollTools?.(S.tasks);
     if (!editor.active && S.route === 'tasks' && !$('#modal').open && !$('#detail').open) renderTasks();
   } catch (error) {
     pollFailure('tasks', error);
@@ -1439,20 +1527,6 @@ function renameGroupDialog() {
   );
 }
 
-function similarDialog() {
-  modal(
-    '查找相似图片',
-    `<label class="field"><span class="help-label">相似阈值（0–16）${hint("相似阈值", "threshold", HELP.similar + HELP.threshold)}</span><input id="similar-threshold" type="number" min="0" max="16" value="8"></label>`,
-    async () => {
-      await api('/api/similar', {threshold: Number($('#similar-threshold').value)});
-      S.modalDirty = false;
-      closeModal(false);
-      navigate('tasks');
-      await pollTasks();
-    },
-    '开始比较'
-  );
-}
 
 function exportMediaDialog() {
   modal(
@@ -1475,6 +1549,9 @@ async function action(key, node) {
     S.dirty = false;
   }
   switch (key) {
+    case 'find-source':
+      sourceSearch.open(Number(node.dataset.id), node.closest('#detail')?.querySelector('.detail-preview video,.detail-preview audio'));
+      break;
     case 'roam-overview':
       navigate('roam', {}, 0, null, {sort: 'newest'});
       break;
@@ -1686,24 +1763,12 @@ async function action(key, node) {
       toast('已开始后台检索');
       await pollTasks();
       break;
-    case 'similar':
-      similarDialog();
+    case 'work-result':
+      await navigate(node.dataset.tool, {task:node.dataset.id});
       break;
     case 'pixel-results':
-      await showPixelResults(node.dataset.id, Number(node.dataset.page || 0));
-      break;
-    case 'similar-results': {
-      const result = await taskDetails(node.dataset.id);
-      if (S.route === 'tasks' && !editor.active && !document.querySelector('dialog[open]')) {
-        S.similarGroups = result.groups;
-        S.similarPage = 0;
-        showSimilar();
-      }
-      break;
-    }
-    case 'similar-page':
-      S.similarPage = Number(node.dataset.page);
-      showSimilar();
+    case 'similar-results':
+      await navigate('duplicates', {method:key === 'pixel-results' ? 'pixels' : 'similar', task:node.dataset.id});
       break;
     case 'rebuild-thumbs':
       await api('/api/rebuild-thumbs', {});
@@ -1749,25 +1814,6 @@ async function action(key, node) {
   }
 }
 
-async function showPixelResults(id, page) {
-  const result = await api('/api/storage/pixels?id=' + encodeURIComponent(id) + '&page=' + page);
-  const items = result.items.map(item =>
-    `<button class="similar-item" type="button" data-open="${item.id}"><img src="/thumb/${item.id}" alt="">
-      <span>${esc(item.name)} · ${size(item.size)}</span><span>当前格式 ${esc(item.format.slice(1).toUpperCase())}</span></button>`).join('');
-  modal('像素相同的图片 · 第 ' + result.group + ' 组',
-    '<p class="hint">点开详情核对来源、标签和文件大小。确认多余后可在详情中移除，不会自动删除。</p>' +
-    '<div class="check-grid">' + (items || '这些记录已移除，请重新检查。') + '</div>' +
-    '<div class="pagination">' + pagination(page, result.pages, 'data-action="pixel-results" data-id="' + esc(id) + '"', '像素查重') + '</div>', null);
-}
-
-function showSimilar() {
-  const groups = S.similarGroups || [], start = S.similarPage * 10;
-  modal(
-    `相似图片 · ${groups.length} 组`,
-    `<p class="hint">点击打开媒体详情进行人工比较。当前显示第 ${start + 1}–${Math.min(start + 10, groups.length)} 组。</p>${groups.slice(start, start + 10).map((g, i) => `<h3>第 ${start + i + 1} 组 · ${g.length} 项</h3><div class="check-grid">${g.slice(0, 60).map(r => `<button class="similar-item" type="button" data-open="${r.id}"><img src="/thumb/${r.id}" loading="lazy" alt=""><span>${esc(r.original_name)}</span></button>`).join('')}</div>${g.length > 60 ? '<p class="hint">此组仅预览前 60 项</p>' : ''}`).join('')}<div class="pagination">${pagination(S.similarPage, Math.ceil(groups.length / 10), 'data-action="similar-page"', '相似结果')}</div>`,
-    null
-  );
-}
 
 function setupCoverPicker(current, imagesOnly) {
   S.coverSelection = current;
@@ -1881,7 +1927,8 @@ document.addEventListener('click', event => {
     }
     if (node.dataset.open) {
       const id = Number(node.dataset.open);
-      if (event.ctrlKey || event.metaKey || event.shiftKey) {select(id, event.shiftKey);} else {
+      if (event.ctrlKey || event.metaKey || event.shiftKey ||
+          (androidPage && S.selected.size && node.closest('#media-grid'))) {select(id, event.shiftKey);} else {
         if ($('#modal').open && !await closeModal()) return;
         openItem(id);
       }
@@ -2080,12 +2127,19 @@ document.addEventListener('error', event => {
   const node = event.target;
   if (node.matches?.('img,video,audio') && node.closest('.editor-preview,#lightbox,#detail .detail-preview,.batch-player')) {
     void previewFailure(node);
-  } else if (node.tagName === 'IMG' && !node.hasAttribute('data-roam-poster') && !node.closest('#roam-reader,#roam-home')) node.remove();
+  } else if (node.tagName === 'IMG' && !node.hasAttribute('data-roam-poster') && !node.closest('#roam-reader,#roam-home,.source-player')) node.remove();
 }, true);
 document.addEventListener('keydown', event => {
   if ($('#action-confirm')) return;
   const shortcut = event.ctrlKey || event.metaKey;
   const key = event.key.toLowerCase();
+  if (sourceSearch.acceptsInput) {
+    if (shortcut && key === 'f') {
+      event.preventDefault();
+      sourceSearch.focus();
+    }
+    if (sourceSearch.dialogOpen || key === 'f') return;
+  }
   if (editor.active) {
     if (shortcut && key === 's') {
       event.preventDefault();
@@ -2094,6 +2148,19 @@ document.addEventListener('keydown', event => {
     return;
   }
   if (reader.active && !$('#detail').open) return;
+  if (shortcut && !document.querySelector('dialog[open]')) {
+    if (key==='f' && (workshop || S.route==='tools')) {
+      event.preventDefault();
+      if (workshop) workshop.search();
+      else $('.tool-top input').focus();
+      return;
+    }
+    if (key==='o' && workshop) {
+      event.preventDefault();
+      workshop.pick();
+      return;
+    }
+  }
   if (shortcut && key === 'f' && !$('#modal').open && !$('#detail').open) {
     event.preventDefault();
     if (S.route === 'roam') {
@@ -2127,6 +2194,7 @@ let dragDepth = 0;
 document.addEventListener('dragenter', e => {
   if (e.dataTransfer.types.includes('Files')) {
     e.preventDefault();
+    if (sourceSearch.acceptsInput || workshop) return;
     dragDepth++;
     $('#dropzone').hidden = false;
   }
@@ -2145,8 +2213,20 @@ document.addEventListener('drop', e => {
   e.preventDefault();
   dragDepth = 0;
   $('#dropzone').hidden = true;
-  if (androidPage) importDialog();
+  if (sourceSearch.acceptsInput) sourceSearch.useFile(e.dataTransfer.files[0]);
+  else if (workshop) workshop.add(e.dataTransfer.files);
+  else if (androidPage) importDialog();
   else upload(e.dataTransfer.files).catch(error => toast(error.message, true));
+});
+document.addEventListener('paste', event => {
+  if (workshop && !sourceSearch.acceptsInput && event.clipboardData?.files.length && !document.querySelector('dialog[open]')) {
+    event.preventDefault();
+    workshop.add(event.clipboardData.files);
+    return;
+  }
+  if (!sourceSearch.acceptsInput || !event.clipboardData?.files.length) return;
+  event.preventDefault();
+  sourceSearch.useFile(event.clipboardData.files[0]);
 });
 window.addEventListener('pagehide', () => importEditor.flush(true).catch(() => {}));
 window.addEventListener('beforeunload', e => {
@@ -2327,6 +2407,9 @@ const roamHome = createRoamHome({
   read: (source, node) => reader.open(source, node), resume: () => reader.position(),
   fail: error => toast(error.message, true),
 });
+const sourceSearch = createSourceSearch({
+  api, esc, icon, hint, title, androidPage, meta: () => S.meta
+});
 const reader = createRoamReader({
   dialog: $('#roam-reader'), api, meta: () => S.meta, esc, title, icon, openItem,
   reportRoamFailure,
@@ -2347,7 +2430,7 @@ const draftOptions = {
 };
 // The editor rebuilds its columns when the selected member or open tool changes.
 const scrollEditor = $('#editor-page');
-const scrollRegions = '.editor-items,.editor-options,#ai-editor,.ai-picker-list,.editor-bulk-actions,.import-batch-ai,.import-batch-list';
+const scrollRegions = '.editor-items,.editor-options,#ai-editor,.ai-picker-list,.editor-bulk-actions,.import-batch-ai,.import-batch-list,.import-batch-options';
 
 function markScrollEdges(node) {
   node.toggleAttribute('data-more-above', node.scrollTop > 1);

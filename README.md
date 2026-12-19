@@ -3,13 +3,14 @@
 个人本地媒体（图片、动图、音频、视频）管理工具。可使用独立桌面窗口或本机网页，支持桌面快捷浮球。数据库和媒体保存在便携目录，可整体复制到另一台电脑。
 
 - 按发布者、平台、标签和智能集合检索，支持批量标注、收藏、备注及撤销/重做。
-- 文件或文件夹导入、命名规则识别、内容指纹判重、相似图片人工去重。
+- 文件或文件夹导入、命名规则识别、内容指纹判重。
+- 在「工具」中[查找图片、音频和视频的来源](user-guide.md#在网上找来源)，或[检查像素相同及画面相似的图片](user-guide.md#图片查重)，按组核对后手动移除。
 - 详情预览与播放、混合媒体组、图片与动图组下拉/双页阅读、漫游时悬停播放动图、音频和视频，可切换为进入可见区域播放。
 - 格式转换、提取音频、按标签导出 ZIP、配置备份、移除记录与恢复。
 
 **第一次在 Windows 使用**，在仓库页点 **Code → Download ZIP**，将压缩包完整解压到可写的文件夹，然后双击 `启动桌面版.vbs` 或 `启动网页版.vbs`。如果弹窗提示缺少 Python 或组件，按[环境与安装](#环境与安装)操作一次，再双击原来的启动脚本。
 
-**下载正式版或升级**，打开 [GitHub Releases](https://github.com/apple-banana-cake/mediaFilesManager/releases/latest)。电脑端选择 **Source code (zip)**，Android 手机选择 **MediaFilesManager.apk**，单独更新 Chrome 扩展可下载 **media-manager-chrome.zip**。扩展也随电脑端源码提供，选择一种方式安装即可。
+**下载正式版或升级**，打开 [GitHub Releases](https://github.com/apple-banana-cake/mediaFilesManager/releases/latest)。电脑端选择 **Source code (zip)**，解压后已包含 Chrome 扩展。首次使用直接加载项目内的 `app/extension/` 即可。**media-manager-chrome.zip** 供单独分发扩展使用。Android 手机选择 **MediaFilesManager.apk**。
 
 升级电脑端前，先退出桌面版和网页版，备份整个 `data/`。把新版解压到新目录，将原来的 `data/` 复制到新版 `app/` 旁边，按安装说明启动并核对媒体库。使用 Chrome 采集时，请[重新加载新版扩展](app/extension/README.md)。
 
@@ -56,7 +57,11 @@ python -m pip install -r app/requirements.txt
 python app/main.py
 ```
 
-首次启动自动创建 `data/`。网页版默认监听 `127.0.0.1:8765`，桌面版默认监听 `127.0.0.1:8766`。在 Chrome 加载 `app/extension/` 后，扩展会自动连接运行中的网页版和桌面版。两端同时运行时，右键点击扩展图标，选择「选择媒体和接收端」，在「采集到」切换目标。从 1.13 或更早的版本升级时，请在 Chrome 扩展页点「加载已解压的扩展程序」，重新选择新版目录。
+首次启动自动创建 `data/`。网页版默认监听 `127.0.0.1:8765`，桌面版默认监听 `127.0.0.1:8766`。
+
+**安装 Chrome 扩展**。打开「设置 → 浮球与 Chrome 采集 → 安装 Chrome 扩展」，按提示打开 `chrome://extensions/`，开启开发者模式，点「加载已解压的扩展程序」，选择设置里显示的项目目录。搬动项目或解压新版到新目录后，需重新选择目录。详见[安装浏览器插件](user-guide.md#安装浏览器插件)。
+
+扩展会自动连接运行中的网页版和桌面版。两端同时运行时，右键点击扩展图标，选择「选择媒体和接收端」，在「采集到」切换目标。从 1.13 或更早的版本升级时，请在 Chrome 扩展页点「加载已解压的扩展程序」，重新选择新版目录。
 
 ## 启动与退出
 
@@ -116,7 +121,11 @@ FFmpeg 是可选工具，源码版由用户按需安装。Windows 用户可从 [
 
 ### 构建 Android APK
 
-在本项目根目录执行 `python android/build.py`，产物为 `dist/MediaFilesManager.apk`。应用包名为 `cn.mfm.library`，最低 Android 8.0，建议更新 Android System WebView。仅申请网络权限，选取文件使用系统选择器。手机与电脑端建议同时更新。
+在本项目根目录执行 `python android/build.py`，产物为 `dist/MediaFilesManager.apk`。应用包名为 `cn.mfm.library`，最低 Android 8.0，建议更新 Android System WebView。申请网络和请求安装更新的权限，选取文件使用系统选择器。手机与电脑端建议同时更新。
+
+从 APK 1.3 开始，连接时自动比较已配对电脑上 `dist/MediaFilesManager.apk` 和已安装的版本。也可点「本机 → 检查更新」。电脑无需运行 Android SDK，替换安装包后即可重新检查。发布时应沿用原签名，递增 `android/AndroidManifest.xml` 的 `versionCode` 并更新 `versionName`，再构建 APK。只修改源码或显示名称不会触发升级。
+
+APK 1.3 支持在手机上使用完整的[媒体工具](user-guide.md#媒体工具)、长按多选、滑动切图和离线连续浏览。覆盖安装后请重启更新后的电脑端。手机文件由用户选取，工具任务在配对电脑上处理。
 
 APK 1.1 新增从系统分享或粘贴作品链接获取、双向交接待导入草稿。覆盖安装后重启更新的电脑端，链接获取还需在 Chrome 重新加载 [1.16.0 及以上版本的扩展](app/extension/README.md)。操作见[手机接手和交回](user-guide.md#android-手机)。
 

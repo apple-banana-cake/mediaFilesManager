@@ -36,8 +36,8 @@ from ..library_lock import LibraryLock
 from ..storage_maintenance import StorageMaintenance
 from .editor_service import EditorService
 from .playback import InlinePlayback, SEGMENT_SECONDS
-from . import import_drafts
-from . import ai_api, ai_cache
+from . import import_drafts, tool_jobs
+from . import ai_api, ai_cache, ai_rules, ai_tagging
 from .links import png_image
 from .bridge import CAPTURE_EXTENSION_ORIGIN, websocket
 
@@ -50,7 +50,9 @@ STATIC_ASSETS = {
     **{f"/{name}": name for name in """
         app-icon.svg dialog.js import-workspace.js import-tag-review.js app.js style.css
         scrollbars.css workspace.css controls.js management.js groups.js roaming.js playback.js desktop-playback.js
-        settings-page.js ai-settings.js ai-editor.js batch-tag-page.js ai-review.js authors.js
+        settings-page.js extension-setup.js source-search.js source-search.css tools.js tools.css
+        workshop.js workshop.css tool-catalog.js phone-ui.js phone-ui.css
+        ai-settings.js ai-rules.js ai-editor.js batch-tag-page.js ai-review.js authors.js
         authors.css editor.js editor.css links.js media-meta.js button-feedback.js tag-review.html
         tag-review.css tag-review.js guide.html guide.css guide.js guide-content.js guide-images.js
         page-keys.js roam-home.js roam-reader.js roam-views.js roam-gallery.js roam-home.css
@@ -64,11 +66,11 @@ REVIEW_BUSY = "标签整理正在使用标签库，请先保存或结束整理�
 HTTP_LOG_PATH_WORDS = frozenset("""
     ack add ai alias annotations archives author-feed author-profile authors avatar bootstrap bridge
     cancel capture capture-result clear collection config convert cover cover-candidates delete delete-absent-records
-    detail diagnostics discard editor error event export file finish group groups health icons image
+    detail diagnostics discard editor error event export extension file finish group groups health icons image
     import inspect items logs maintenance manage media member members models move options pair prepare
     preview profiles rebuild-thumbs redo refresh remove remove-item rename report request restore retry reveal-file
-    roam save scan selection settings shutdown similar socket start status storage tag tags task tasks
-    test themes undo upload absent-records
+    roam save scan selection settings setup shutdown similar socket start status storage tag tags task tasks
+    source-clip test themes undo upload absent-records
 """.split())
 
 # Identify the code loaded into this process, rather than silently reusing stale code.
@@ -91,6 +93,37 @@ def safe_path(root, relative):
     if not candidate.is_relative_to(root) or candidate == root:
         raise ValueError("文件路径超出允许范围")
     return candidate
+
+
+def extension_directory():
+    folder = safe_path(_APP, "extension")
+    if folder != _APP / "extension" or not safe_path(folder, "manifest.json").is_file():
+        raise ValueError("未找到项目自带的 Chrome 扩展，请重新解压完整项目。")
+    return folder
+
+
+def extension_setup(body):
+    if body and (set(body) != {"open"} or body["open"] is not True):
+        raise ValueError("只可查看或打开当前项目的扩展目录")
+    folder = extension_directory()
+    try:
+        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        version = manifest["version"]
+        if not isinstance(version, str) or not re.fullmatch(r"\d+(?:\.\d+){0,3}", version):
+            raise ValueError()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("扩展清单损坏，请重新解压完整项目。") from exc
+    # A one-file executable may unpack its resources outside the installation.
+    # Never point Chrome at a temporary directory that disappears on exit.
+    persistent = folder.is_relative_to(paths.APP_DIR.resolve())
+    if body.get("open"):
+        if not persistent:
+            raise ValueError("请先将扩展 ZIP 解压到项目内的固定目录。")
+        try:
+            open_folder(folder)
+        except OSError as exc:
+            raise ValueError("无法打开扩展目录，请复制路径后手动打开。") from exc
+    return dict(directory=str(folder) if persistent else "", version=version)
 
 
 def ids(value):
@@ -120,6 +153,7 @@ class LibraryService(EditorService):
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="library")
         self.tasks = {}
         self.ai_connections = ai_api.Connections()
+        self.ai_rules = ai_rules.RuleBook()
         self.ai_catalogs = ai_api.ModelCatalogs()
         self.ai_results = ai_cache.TagResults(AITagCache(database.path))
         self.ai_protocols = ai_cache.ProtocolHints()
@@ -472,13 +506,39 @@ class LibraryService(EditorService):
                         build=BUILD_ID, library_id=self.library_id, runtime_mode=self.runtime_mode, demo=getattr(self, "demo", False))
         if route == "/api/logs":
             return self.diagnostics.snapshot(param("limit", "200"))
+        if route == "/api/tools/picker":
+            kinds = tool_jobs.TOOLS[param("tool")][3]
+            if not kinds:
+                raise ValueError("此工具无需选择文件。")
+            return self.db.tool_picker(kinds, param("q")[:300], min(offset, 2**31-1))
+        if route == "/api/tools/page":
+            tid, index = param("id"), int(param("page", 0))
+            with self.lock:
+                task = self.tasks.get(tid, {})
+                if (not task.get("tool") or task["status"] != "completed" or
+                        not 0 <= index < task["result"].get("pages", 0)):
+                    raise ValueError("结果已过期，请重新检查。")
+                file = safe_path(self.root, f"{tid}/page-{index}.json")
+                batch = json.loads(file.read_text(encoding="utf-8"))
+            current = {row["id"]: row for row in self.db.get_media_many([mid for mid, _ in batch])}
+            return dict(items=[dict(id=mid, reason=reason, name=(current[mid]["alias"] or
+                current[mid]["original_name"] or "未命名") if mid in current else "记录已移除",
+                available=mid in current) for mid, reason in batch])
         if route == "/api/storage/status":
             return self.storage.snapshot()
-        if route == "/api/storage/pixels":
+        if route in ("/api/storage/pixels", "/api/similar"):
+            similar_query = route == "/api/similar"
+            if similar_query and not param("id"):
+                return dict(comparable_images=self.db.comparable_image_count())
             with self.lock:
                 task = self.tasks.get(param("id"), {})
-                pages = task.get("result", {}).get("pixel_pages", [])
-            return storage_analysis.pixel_page(self.db, pages, int(param("page", 0)))
+                result = task.get("result", {})
+            if task.get("status") != "completed" or ("groups" if similar_query else "pixel_pages") not in result:
+                raise ValueError("没有可用的查重结果，请重新检查。")
+            index = int(param("page", 0))
+            if similar_query or param("review") == "1":
+                return storage_analysis.comparison_page(self.db, result, index)
+            return storage_analysis.pixel_page(self.db, result["pixel_pages"], index)
         if route == "/api/settings/maintenance":
             return dict(missing_files=self.db.count_missing(),
                         comparable_images=self.db.comparable_image_count(),
@@ -904,9 +964,11 @@ class LibraryService(EditorService):
         self.diagnostics.event("ai.protocol_fallback", kind="responses", phase="chat", status=status)
 
     def ai_request(self, route, body, activity=None):
+        if route == "/api/ai/rules":
+            return self.ai_rules.manage(body)
         if route == "/api/ai/profiles":
             return {"profiles": self.ai_connections.public(), "providers": ai_api.PROVIDER_NAMES,
-                    "formats": ai_api.FORMAT_PRESETS}
+                    "formats": ai_api.FORMAT_PRESETS, "rule_modes":self.ai_rules.catalog(self.ai_rules.read())}
         if route == "/api/ai/delete":
             return self.ai_connections.change(body, delete=True)
         if route == "/api/ai/save":
@@ -929,10 +991,15 @@ class LibraryService(EditorService):
                     raise ValueError("连接地址或格式已变化，请核对要使用的 AI 连接")
                 if body.get("model"):
                     profile["model"] = ai_api.short(body["model"], 300)
-                if body.get("effort") == "economy":
+                profile.update(self.ai_rules.resolve(body, organize=route=="/api/ai/organize-tags"))
+                effort = ai_api.short(body.get("effort",""), 32)
+                if effort in ai_rules.AUTO_EFFORTS:
+                    profile.update(self.ai_catalogs.economical_effort(profile, ai_rules.AUTO_EFFORTS[effort]))
+                elif route == "/api/ai/tag" and effort in ("economy","balanced","accurate"):
+                    profile.update(self.ai_catalogs.economical_effort(profile, body["effort"]))
+                elif body.get("effort") == "economy":
                     profile.update(self.ai_catalogs.economical_effort(profile))
-                elif body.get("effort"):
-                    effort = ai_api.short(body["effort"], 32)
+                elif effort:
                     catalog = self.ai_catalogs.read(profile)
                     mode, levels = self.ai_catalogs.thinking(profile, catalog, profile["model"])
                     if effort not in levels:
@@ -1081,11 +1148,15 @@ class LibraryService(EditorService):
         if tags_only:
             if not metadata["current"]:
                 return {"suggestions": [], "skipped": True, "usage": {}}
+            for name in metadata["current"]:
+                metadata["current_categories"].setdefault(name, "")
         else:
             membership = body.get("tag_categories", {})
             if not isinstance(membership, dict) or not membership.keys() <= set(metadata["vocabulary"]):
                 raise ValueError("标签分类与候选列表不一致")
             metadata["tag_categories"] = {name: ai_api.short(category, 300) for name, category in membership.items()}
+            for name in metadata["current"]:
+                metadata["current_categories"].setdefault(name, metadata["tag_categories"].get(name, ""))
             common = body.get("common", [])
             if not isinstance(common, list) or len(common) > 128 or any(not isinstance(n, str) or n not in membership for n in common):
                 raise ValueError("公共词表与候选列表不一致")
@@ -1093,22 +1164,7 @@ class LibraryService(EditorService):
             if kind in ("image", "animation", "video"):
                 with self.decode_slots:
                     jpeg = self.preview_jpeg(source, kind, 896, representative=True)
-        usage = {}
-
-        def predict():
-            return ai_api.suggest(dict(profile, token_counts=usage), metadata, jpeg, on_fallback=self.ai_fallback)
-
-        reuse = body.get("reuse")
-        if reuse not in ("auto", "refresh"):
-            return {"suggestions": predict(), "usage": usage}
-        key = ai_cache.digest(["tag-result-v2", ai_api.Connections.test_key(profile).hex(), profile.get("effort"),
-                               profile.get("effort_mode"), ai_api.CLASSIFY_RULES if tags_only else ai_api.RULES,
-                               metadata, hashlib.sha256(jpeg or b"").hexdigest()])
-        receipt = ai_cache.digest([self.token, key])
-        if reuse == "auto" and body.get("completed") == receipt:
-            return {"unchanged": True, "receipt": receipt}
-        rows, reused = self.ai_results.resolve(key, reuse == "refresh", predict)
-        return {"suggestions": rows, "receipt": receipt, "reused": reused, "usage": usage}
+        return ai_tagging.analyze(profile, metadata, jpeg, body, self.ai_fallback, self.ai_results, self.token)
 
     def current_tag_review(self):
         # Caller holds self.lock. A closed browser cannot strand the catalog.
@@ -1198,6 +1254,8 @@ class LibraryService(EditorService):
         if route == "/api/logs/clear":
             self.diagnostics.clear()
             return {}
+        if route == "/api/extension/setup":
+            return extension_setup(body)
         if route == "/api/bridge/report":
             if self.bridge_queue is None:
                 phase = body.get("phase")
@@ -1287,7 +1345,8 @@ class LibraryService(EditorService):
 
             def compare(cancel, progress, tid):
                 groups = similar.find_groups(self.db.list_images_with_phash(), threshold, progress, cancel)
-                return {"groups": [[dict(r) for r in group] for group in groups], "cancelled": cancel.is_set()}
+                return {"groups": [[dict(r) for r in group] for group in groups],
+                        "threshold": threshold, "cancelled": cancel.is_set()}
 
             return self.submit("检查相似图片", compare, private=True)
         if route == "/api/export":
@@ -2225,6 +2284,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("头像过大")
                     service.uploads[query["id"][0]]["avatar"] = png_image(self.rfile.read(length), 256)
                     return self.json({})
+                if route == "/api/tools/run":
+                    return self.json(tool_jobs.receive(service, self.rfile, length, self.media_path))
                 if route == "/api/upload/file":
                     stream = self.rfile
                     if 0 <= length <= 65536:
@@ -2293,18 +2354,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self.stream_tag_review(body)
                 if route == "/api/playback":
                     return self.playback_segment(body)
+                if route == "/api/source-clip":
+                    return self.source_clip(body)
                 return self.json(service.post(route, body))
             if route in ("/shortcut-keys.js", "/scrollbars.js"):
                 return self.file(_APP / "extension" / route[1:], cache=True)
             if route == "/extension.zip":
                 import zipfile
-                extension = _APP / "extension"
+                extension = extension_directory()
                 with tempfile.TemporaryDirectory(dir=service.root) as directory:
                     target = Path(directory) / "media-manager-chrome.zip"
                     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
                         for pattern in ("manifest.json", "*.js", "*.html", "*.css", "icons/*.png", "README.md", "LICENSE"):
                             for source in sorted(extension.glob(pattern)):
-                                archive.write(source, source.relative_to(extension))
+                                relative = source.relative_to(extension)
+                                archive.write(safe_path(extension, relative), relative)
                     return self.file(target, target.name)
             if route.startswith("/api/"):
                 return self.json(service.get(route, query))
@@ -2368,6 +2432,19 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_relative_to(paths.MEDIA_DIR.resolve()):
             raise PermissionError("媒体路径无效")
         return target
+
+    def source_clip(self, body):
+        service = self.server.service
+        mid = body.get("id")
+        if type(mid) is not int or not 0 < mid < 2**63:
+            raise ValueError("请选择库中的音频或视频。")
+        row = service.db.get_media(mid)
+        if not row or row["missing"] or row["media_type"] not in ("audio", "video"):
+            raise FileNotFoundError("没有可用的音频或视频。")
+        clip = service.inline_playback.source_clip(
+            self.media_path(row), body.get("start"),
+            lambda: service.closed or bool(select.select([self.connection], [], [], 0)[0]))
+        return self._send_content(clip, "audio/wav", cache_control="no-store")
 
     def playback_segment(self, body):
         service = self.server.service

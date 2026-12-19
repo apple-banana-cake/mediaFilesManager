@@ -1,10 +1,12 @@
 """Short, in-memory WebM segments for codecs missing in Qt WebEngine."""
 
+import io
 import json
 import math
 import subprocess
 import threading
 import time
+import wave
 from collections import OrderedDict
 from contextlib import contextmanager
 
@@ -86,6 +88,29 @@ class InlinePlayback:
             return False
         with self._slot(cancelled):
             return self._probe(path, cancelled)[1] == "aac"
+
+    def source_clip(self, path, start, cancelled):
+        """Return at most 20 seconds of mono audio without file tags or video."""
+        if type(start) not in (float, int) or not 0 <= start <= 2**31 - 1:
+            raise ValueError("请选择有效的声音起点。")
+        ffmpeg = paths.find_tool("ffmpeg")
+        if not ffmpeg:
+            raise ValueError("未找到 FFmpeg，请改用原文件识别。")
+        rate, seconds = 22050, 20
+        limit = rate * seconds * 2
+        with self._slot(cancelled):
+            try:
+                pcm = _run([ffmpeg, "-nostdin", *INPUT_OPTIONS, "-ss", str(start), "-threads", "2",
+                            "-i", str(path), "-t", str(seconds), "-map", "0:a:0", "-vn",
+                            "-ar", str(rate), "-ac", "1", "-fs", str(limit), "-f", "s16le", "pipe:1"],
+                           cancelled)
+            except ValueError as exc:
+                raise ValueError("未能截取声音，请确认文件有音轨并将播放位置移到结尾前。") from exc
+        output = io.BytesIO()
+        with wave.open(output, "wb") as audio:
+            audio.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            audio.writeframes(pcm[:limit])
+        return output.getvalue()
 
     def segment(self, path, kind, start, preview, cancelled):
         if type(start) is not int or start < 0 or start > 2**31-1 or type(preview) is not bool:

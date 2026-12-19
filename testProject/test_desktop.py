@@ -109,6 +109,46 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(coords.pop(), selector + " is covered")
         QTest.mouseClick(self.window.view.focusProxy(), Qt.LeftButton, pos=QPoint(*map(round, coords)))
 
+    def test_source_search_opens_only_selected_url_in_browser(self):
+        from urllib.parse import parse_qs, urlsplit
+        with patch("src.desktop.runtime.open_browser") as browser:
+            self.click('#navigation [data-route=tools]')
+            self.wait(lambda: self.js("!!document.querySelector('.tool-card[data-route=source]')"))
+            self.click('[data-route=source]')
+            self.wait(lambda: self.js("!!document.querySelector('#source-query')"))
+            self.js("document.querySelector('#source-query').value='风 & 光#1'")
+            browser.assert_not_called()
+            self.click('[data-engine="0"]')
+            self.wait(lambda: browser.called)
+            destination = urlsplit(browser.call_args.args[0])
+            self.assertEqual((destination.hostname,destination.path), ("www.bing.com","/search"))
+            self.assertEqual(parse_qs(destination.query), {"q":["风 & 光#1"]})
+            self.click('[data-method=sound]')
+            self.click('.source-services a')
+            self.wait(lambda: browser.call_count == 2)
+            self.assertEqual(browser.call_args.args[0], "https://aha-music.com/identify-songs-music-recognition-online")
+            self.assertEqual(self.js("location.hash"), "#source")
+
+    def test_source_search_native_file_and_frame_download(self):
+        from PIL import Image
+        source = next((paths.MEDIA_DIR / "image").glob("*.jpg"))
+        self.chosen = [str(source)]
+        self.click('#navigation [data-route=tools]')
+        self.wait(lambda: self.js("!!document.querySelector('.tool-card[data-route=source]')"))
+        self.click('[data-route=source]')
+        self.wait(lambda: self.js("!!document.querySelector('[data-source-file]')"))
+        self.click('[data-source-file]')
+        self.wait(lambda: self.js("document.querySelector('.source-player img')?.naturalWidth>0"))
+        self.assertEqual(self.js("document.querySelector('#source-query').value"), source.stem)
+        target = paths.DATA_DIR / "saved-frame.png"
+        with patch("src.desktop.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+            self.click('[data-save-frame]')
+            self.wait(lambda: target.is_file() and not self.window.downloads)
+        with Image.open(target) as frame:
+            self.assertEqual(frame.format, 'PNG')
+            self.assertLessEqual(max(frame.size), 1600)
+            frame.verify()
+
     def test_library_help_and_close(self):
         self.wait(lambda: self.js("[...document.querySelectorAll('.media-card img')].some(i=>i.complete && i.naturalWidth>0)"))
         if os.environ.get("MFM_DESKTOP_GUIDE_DIR"):

@@ -1,5 +1,7 @@
 import {enhanceControls, pagination} from '/controls.js';
 import {bindAISettings} from '/ai-settings.js';
+import {bindRuleSettings} from '/ai-rules.js';
+import {bindExtensionSetup} from '/extension-setup.js';
 
 const storageModes = {
   balanced: ['均衡模式', '检查中小文件，只在预计能明显省空间时压缩。'],
@@ -11,47 +13,37 @@ const encodingLabels = {original: '原件保留', smart: '智能无损', compact
 const qualityLabels = {high: '高画质', balanced: '均衡', small: '小体积'};
 const encodingDescriptions = {
   original: '保留现有文件格式和画质，停止后续转换。已替换的原件需要从备份恢复。',
-  smart: '尝试把 PNG 和循环 GIF 转为无损 WebP，逐帧检查像素。文件格式会改变。',
+  smart: '尝试把 PNG 和无限循环 GIF 转为无损 WebP，逐帧核对像素。文件至少缩小 10% 且磁盘占用降低才达标。',
   compact: '包含智能无损。另将合适的 JPEG 转为 AVIF，普通 H.264 视频转为 AV1。会损失细节，部分设备可能无法播放。'
 };
 
 function bindStorageAnalysis(view, {api, fail, pollTasks}) {
-  const jobs = [
-    ['estimate', '空间优化预估', '尚未试压', () => ({
-      media_encoding: view.querySelector('#storage-encoding').value,
-      media_quality: view.querySelector('#storage-quality').value
-    })],
-    ['pixels', '检查像素相同的图片', '尚未检查', () => ({})]
-  ].map(([key, title, initial, body]) => {
-    const start = view.querySelector('#storage-' + key);
-    const output = view.querySelector('#storage-' + key + '-status');
-    const results = view.querySelector('#storage-pixel-results');
-    start.onclick = async () => {
-      start.disabled = true;
-      output.textContent = '正在排队…';
-      try {
-        await api('/api/storage/' + key, body());
-        await pollTasks();
-      } catch (error) {
-        start.disabled = false;
-        output.textContent = initial;
-        fail(error.message);
-      }
-    };
-    return tasks => {
-      const task = tasks.find(item => item.title === title);
-      if (!task) return;
-      const active = ['running', 'queued'].includes(task.status);
-      start.dataset.busy = active ? '1' : '';
-      start.disabled = active || (key === 'estimate' && body().media_encoding === 'original');
-      output.textContent = task.message + (active ? ' · 可到「任务」取消' : '');
-      if (key === 'pixels') {
-        results.hidden = !task.pixel_count;
-        results.dataset.id = task.id;
-      }
-    };
-  });
-  return tasks => jobs.forEach(update => update(tasks));
+  const start = view.querySelector('#storage-estimate');
+  const output = view.querySelector('#storage-estimate-status');
+  const encoding = view.querySelector('#storage-encoding');
+  start.onclick = async () => {
+    start.disabled = true;
+    output.textContent = '正在排队…';
+    try {
+      await api('/api/storage/estimate', {
+        media_encoding: encoding.value,
+        media_quality: view.querySelector('#storage-quality').value
+      });
+      await pollTasks();
+    } catch (error) {
+      start.disabled = encoding.value === 'original';
+      output.textContent = '尚未试压';
+      fail(error.message);
+    }
+  };
+  return tasks => {
+    const task = tasks.find(item => item.title === '空间优化预估');
+    if (!task) return;
+    const active = ['running', 'queued'].includes(task.status);
+    start.dataset.busy = active ? '1' : '';
+    start.disabled = active || encoding.value === 'original';
+    output.textContent = task.message + (active ? ' · 可到「任务」取消' : '');
+  };
 }
 
 function bindMaintenance(view, {api, size}) {
@@ -89,9 +81,9 @@ function bindMaintenance(view, {api, size}) {
     try {
       const result = await api('/api/settings/maintenance');
       if (!files.isConnected || request !== libraryRequest) return;
-      const {missing_files, missing_thumbnails, comparable_images, log_bytes} = result;
+      const {missing_files, missing_thumbnails, log_bytes} = result;
       const thumbs = missing_thumbnails === null ? '缩略图数量未知' : `缺失缩略图 ${missing_thumbnails} 张`;
-      files.textContent = `已知失效路径 ${missing_files} 个 · 可比较图片 ${comparable_images} 张 · ${thumbs}`;
+      files.textContent = `已知失效路径 ${missing_files} 个 · ${thumbs}`;
       logs.textContent = log_bytes === null ? '日志占用未知' : `日志占用 ${log_bytes ? size(log_bytes) : '0 B'}`;
     } catch (error) {
       if (!files.isConnected || request !== libraryRequest) return;
@@ -471,10 +463,7 @@ export function renderSettings(view, {
           <p id="shortcut-status" class="hint" role="status">在作品页按快捷键即可获取，隐藏浮球后也可使用。</p></div></form>
       <div class="pref-row"><span>扩展连接</span><div><strong id="bridge-status" role="status">正在检查自动连接…</strong>
         ${button('重新尝试连接', 'bridge-retry')}<p id="bridge-problem" class="hint"></p></div></div>
-      <details class="extension-guide"><summary>下载与安装扩展</summary>
-        <ol><li><a href="/extension.zip" download>下载 Chrome 扩展</a>并解压。</li>
-        <li>在 Chrome 扩展管理页开启开发者模式，选择“加载已解压的扩展程序”。从 1.13 或更早的版本升级时，重新选择新版扩展目录。启用后会自动连接运行中的网页版和桌面版。</li>
-        <li>点击扩展图标直接获取新作品，已有记录或草稿时弹出列表。右键点击图标可<a href="/guide.html#extensionWork" target="_blank" rel="noopener">选择媒体和接收端</a>。浮球和快捷键仍会获取整份作品。支持 Pixiv、X、Tenor 动图、<a href="/guide.html#tiktok" target="_blank" rel="noopener">TikTok</a>、<a href="/guide.html#bilibili" target="_blank" rel="noopener">哔哩哔哩视频及图文</a>、<a href="/guide.html#rule34" target="_blank" rel="noopener">Rule34.xxx 单帖</a>和 <a href="/guide.html#danbooru" target="_blank" rel="noopener">Danbooru 单帖</a>。</li></ol></details>
+      <details class="extension-guide"></details>
     </section>
     <section class="panel settings-panel storage-settings">
       <header><h2>媒体库与备份</h2></header>
@@ -496,13 +485,9 @@ export function renderSettings(view, {
       <div class="pref-row"><span>整理状态</span><div><p class="hint" id="storage-status" role="status">正在检查媒体盘…</p>
         <button type="button" class="button" id="storage-pause">暂停整理</button>
         <button type="button" class="button" id="storage-retry" disabled>重新检查</button></div></div>
-      <div class="pref-row" id="storage-duplicates"><span class="help-label">图片查重 ${hint('图片查重','pixelDuplicates','逐像素比较不同格式的静态图片。仅列出重复候选，需人工核对。')}</span>
-        <div><button class="button" type="button" id="storage-pixels">检查像素相同的图片</button>
-          <button class="button" type="button" id="storage-pixel-results" data-action="pixel-results" hidden>查看结果</button>
-          <p class="hint" id="storage-pixels-status" role="status">尚未检查</p></div></div>
       <div class="pref-row"><span>导出与恢复</span>${actions(button('备份配置 ZIP', 'export-config'), button('导出媒体 ZIP', 'export-media'),
     button('导出整理信息 JSON', 'export-json'), button('从配置包恢复', 'config-import'))}</div>
-      <div class="pref-row"><span>媒体维护</span>${actions('<p class="hint" id="settings-files">正在检查媒体记录和缩略图…</p>', button('检索媒体路径', 'scan'), button('检查相似图片', 'similar'), button('重建缺失缩略图', 'rebuild-thumbs'))}</div>
+      <div class="pref-row"><span>媒体维护</span>${actions('<p class="hint" id="settings-files">正在检查媒体记录和缩略图…</p>', button('检索媒体路径', 'scan'), button('重建缺失缩略图', 'rebuild-thumbs'))}</div>
       <div class="pref-row"><span class="help-label">库外媒体记录 ${hint('库外媒体记录', 'recordCleanup', '检索已移除作品的恢复记录，以及检索路径后仍缺少文件的条目。可逐项核对后永久删除记录。')}</span>
         <div><p class="hint" id="record-scan-status" role="status">尚未检索</p><button type="button" class="button" id="record-scan">检索库外媒体记录</button></div></div>
       <div id="record-results" hidden></div>
@@ -524,20 +509,25 @@ export function renderSettings(view, {
     local.querySelector('#settings-logs').closest('.pref-row').remove();
     local.querySelector('[data-action=shutdown]').closest('.pref-row').remove();
     local.insertAdjacentHTML('beforeend','<div class="pref-row"><span>手机存储</span><div><a class="button" href="/phone.html#home">待导入与离线媒体</a></div></div>'+
-      '<div class="pref-row"><span>媒体管理</span>'+actions(button('检查相似图片','similar'),button('导出媒体 ZIP','export-media'),button('导出整理信息 JSON','export-json'))+'</div>');
+      '<div class="pref-row"><span>媒体管理</span>'+actions(button('导出媒体 ZIP','export-media'),button('导出整理信息 JSON','export-json'))+'</div>');
   } else {
     bindMobile(view, {api, esc, hint, fail});
     bindCaptureShortcut(view, save);
+    bindExtensionSetup(view.querySelector('.extension-guide'), body => api('/api/extension/setup', body));
     const connections = document.createElement('section');
     connections.className = 'panel settings-panel';
     connections.id = 'ai-settings';
+    const rules = document.createElement('section');
+    rules.className = 'panel settings-panel';
+    rules.id = 'ai-rule-settings';
     // Let each column grow independently as maintenance results and AI forms expand.
     const general = document.createElement('div'), tools = document.createElement('div');
     general.className = tools.className = 'settings-column';
-    tools.append(connections, view.querySelector('.storage-settings'));
+    tools.append(connections, rules, view.querySelector('.storage-settings'));
     general.append(...view.children);
     view.append(general, tools);
     bindAISettings(connections, {api, esc, hint, modal, closeModal});
+    bindRuleSettings(rules, {api, hint, modal, closeModal});
   }
   const fields = view.querySelector('.playback-fields');
   const panel = fields.closest('section');

@@ -30,7 +30,7 @@ final class Connection {
             this.address = address;
             this.pin = pin;
             this.token = token;
-            factory = tls(new Pin(pin));
+            factory = new DirectTls(tls(new Pin(pin)));
         }
         HttpsURLConnection open(String path, boolean post) throws Exception {
             if (!path.matches("/(api|media|thumb|preview|site-icon|author-avatar|download|phone|staged|staged-avatar)/[^\\r\\n#]*"))
@@ -43,7 +43,7 @@ final class Connection {
             });
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(5000);
-            c.setReadTimeout(path.startsWith("/api/ai/") ? 300000 : 60000);
+            c.setReadTimeout(path.equals("/phone/update") ? 4000 : path.startsWith("/api/ai/") ? 300000 : 60000);
             c.setUseCaches(false);
             c.setRequestProperty("Accept-Encoding", "identity");
             if (token != null) c.setRequestProperty("Authorization", "Bearer " + token);
@@ -63,6 +63,27 @@ final class Connection {
                     try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
                 }
                 return result(c);
+            } finally { c.disconnect(); }
+        }
+        void downloadUpdate(File target, long size, String expected) throws Exception {
+            if (size<=0 || size>128L*1024*1024 || !expected.matches("[0-9a-f]{64}"))
+                throw new IOException("更新信息无效");
+            HttpsURLConnection c=open("/phone/update.apk?sha256="+expected,false);
+            try {
+                if (c.getResponseCode()!=200 || c.getContentLengthLong()!=size)
+                    throw new IOException("安装包已变化，请重新检查更新");
+                MessageDigest digest=MessageDigest.getInstance("SHA-256");
+                try (InputStream in=c.getInputStream(); OutputStream out=new FileOutputStream(target)) {
+                    byte[] buffer=new byte[65536];
+                    for (int n; (n=in.read(buffer))!=-1;) {
+                        size-=n;
+                        if (size<0) throw new IOException("安装包长度不符");
+                        digest.update(buffer,0,n);
+                        out.write(buffer,0,n);
+                    }
+                }
+                if (size!=0 || !expected.equals(hex(digest.digest())))
+                    throw new IOException("下载不完整或安装包校验失败，请重试");
             } finally { c.disconnect(); }
         }
     }
@@ -126,6 +147,37 @@ final class Connection {
         ctx.init(null, new TrustManager[]{pin}, null);
         return ctx.getSocketFactory();
     }
+    // Use layered TLS only. An unconnected SSLSocket may consult a system SOCKS
+    // selector when connected, even if the HTTPS URL was opened with NO_PROXY.
+    private static final class DirectTls extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+        DirectTls(SSLSocketFactory factory) { delegate=factory; }
+        public String[] getDefaultCipherSuites() { return delegate.getDefaultCipherSuites(); }
+        public String[] getSupportedCipherSuites() { return delegate.getSupportedCipherSuites(); }
+        public Socket createSocket(Socket socket,String host,int port,boolean close) throws IOException {
+            return delegate.createSocket(socket,host,port,close);
+        }
+        public Socket createSocket(String host,int port,InetAddress local,int bindPort) throws IOException {
+            Socket socket=new Socket(Proxy.NO_PROXY);
+            try {
+                if (local!=null || bindPort!=0) socket.bind(new InetSocketAddress(local,bindPort));
+                socket.connect(new InetSocketAddress(host,port),5000);
+                return createSocket(socket,host,port,true);
+            } catch (IOException | RuntimeException e) {
+                socket.close();
+                throw e;
+            }
+        }
+        public Socket createSocket(String host,int port) throws IOException {
+            return createSocket(host,port,null,0);
+        }
+        public Socket createSocket(InetAddress host,int port) throws IOException {
+            return createSocket(host.getHostAddress(),port);
+        }
+        public Socket createSocket(InetAddress host,int port,InetAddress local,int bindPort) throws IOException {
+            return createSocket(host.getHostAddress(),port,local,bindPort);
+        }
+    }
     private static String verifyAddress(String input) throws Exception {
         String s = input.trim();
         if (!s.matches("(10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01]))\\.[0-9.]+:[0-9]{1,5}"))
@@ -140,11 +192,15 @@ final class Connection {
     static String probe(String address) throws Exception {
         Pin pin = new Pin(null);
         String[] parts = address.split(":");
-        try (SSLSocket s = (SSLSocket)tls(pin).createSocket()) {
-            s.connect(new InetSocketAddress(parts[0], Integer.parseInt(parts[1])), 5000);
-            s.setSoTimeout(8000);
-            try { s.startHandshake(); }
-            catch (SSLException e) { if (pin.seen == null) throw e; }
+        int port = Integer.parseInt(parts[1]);
+        // Match Peer.open even when a system SOCKS proxy is configured.
+        try (Socket direct = new Socket(Proxy.NO_PROXY)) {
+            direct.connect(new InetSocketAddress(parts[0], port), 5000);
+            try (SSLSocket s = (SSLSocket)tls(pin).createSocket(direct, parts[0], port, true)) {
+                s.setSoTimeout(8000);
+                try { s.startHandshake(); }
+                catch (SSLException e) { if (pin.seen == null) throw e; }
+            }
         }
         if (pin.seen == null) throw new IOException("未能读取电脑证书");
         return pin.seen;

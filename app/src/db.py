@@ -1849,6 +1849,78 @@ class Database:
         with self._lock:
             return self.conn.execute(sql, tuple(params)).fetchall()
 
+    def tool_picker(self, kinds, keyword, offset):
+        """Flat picker including members. Never send stored paths or source metadata."""
+        joins, where, args = self._where(keyword=keyword, collapse=False, search_metadata=True)
+        marks = ",".join("?" * len(kinds))
+        clause = f"FROM media m{joins} WHERE {where} AND m.missing=0 AND m.media_type IN ({marks})"
+        if "animation" in kinds and "image" not in kinds:
+            clause += " AND (m.media_type!='animation' OR lower(m.rel_path) LIKE '%.mp4')"
+        if "animation" in kinds and "video" not in kinds:
+            # APNG may have been registered as a static PNG. Confirm the header only on submission.
+            clause += """ AND (lower(m.rel_path) LIKE '%.gif' OR lower(m.rel_path) LIKE '%.webp'
+                OR lower(m.rel_path) LIKE '%.png' OR lower(m.rel_path) LIKE '%.apng')"""
+        with self._lock:
+            total = self.conn.execute("SELECT COUNT(*) " + clause, (*args, *kinds)).fetchone()[0]
+            rows = self.conn.execute(f"""SELECT m.id,m.alias,m.original_name,m.width,m.height,
+                    m.file_size,m.media_type,m.duration {clause}
+                    ORDER BY m.imported_at DESC, m.id DESC LIMIT 36 OFFSET ?""",
+                    (*args, *kinds, offset)).fetchall()
+        return dict(total=total, items=[dict(row) for row in rows])
+
+    def tool_statistics(self):
+        """Use physical entries for every count, including members, never their group twice."""
+        with self._lock:
+            def query(sql):
+                return [list(row) for row in self.conn.execute(sql)]
+
+            base = " FROM media m WHERE media_type!='group' "
+            def ranking(table):
+                return query(f"""SELECT t.name,COUNT(*) FROM {table} t
+                    JOIN media_{table} a ON a.{table}_id=t.id JOIN media m ON m.id=a.media_id
+                    WHERE m.media_type!='group' GROUP BY t.id ORDER BY 2 DESC,t.id LIMIT 10""")
+
+            return dict(
+                totals=query("SELECT COUNT(*),SUM(favorite),SUM(missing),SUM(file_size)" + base)[0],
+                types=query("SELECT media_type,COUNT(*),SUM(file_size)" + base + "GROUP BY 1 ORDER BY 2 DESC"),
+                months=query("SELECT substr(imported_at,1,7),COUNT(*)" + base + "GROUP BY 1 ORDER BY 1 DESC LIMIT 12"),
+                authors=ranking("author"), tags=ranking("tag"),
+                hosts=query("""SELECT host,COUNT(DISTINCT media_id) FROM media_link l
+                    JOIN media m ON m.id=l.media_id WHERE media_type!='group' AND host!=''
+                    GROUP BY host ORDER BY 2 DESC,host LIMIT 10"""))
+
+    def tool_scan(self, kind):
+        # Fetch bounded pages under the lock. Yield only after releasing it for image IO.
+        statements = {
+            "lookup": """SELECT id,phash,sha256,lossy_sha256 FROM media
+                         WHERE media_type='image' AND missing=0 ORDER BY id""",
+            "colors": """SELECT id FROM media WHERE media_type='image' AND missing=0 ORDER BY id""",
+            "audit": """SELECT m.id,m.missing,m.file_size,m.width,m.height,m.media_type,
+                NOT EXISTS(SELECT 1 FROM media_link WHERE media_id=m.id) no_source,
+                NOT EXISTS(SELECT 1 FROM media_tag WHERE media_id=m.id) no_tag,
+                NOT EXISTS(SELECT 1 FROM media_author WHERE media_id=m.id) no_author
+                FROM media m WHERE media_type!='group' ORDER BY m.id""",
+            "capture": """SELECT work_key,position,total,media_id,group_id,missing
+                FROM capture_member JOIN media ON media.id=media_id WHERE total>1
+                ORDER BY work_key,position""",
+            "series": """SELECT g.group_id,m.original_name FROM media_group g
+                JOIN media m ON m.id=g.media_id WHERE m.media_type IN ('image','animation')
+                ORDER BY g.group_id,g.position,g.media_id"""
+        }
+        sql = statements[kind]
+        with self._lock:
+            cursor = self.conn.execute(sql)
+        try:
+            while True:
+                with self._lock:
+                    batch = cursor.fetchmany(400)
+                if not batch:
+                    break
+                yield from batch
+        finally:
+            with self._lock:
+                cursor.close()
+
     def list_images_with_phash(self):
         with self._lock:
             return self.conn.execute(
@@ -3583,6 +3655,13 @@ class Database:
     def icon_counts(self):
         with self._lock:
             return dict(self.conn.execute("SELECT i.status, COUNT(*) " + self._linked_icons + " GROUP BY i.status"))
+
+    def available_image_ids(self):
+        """Recheck a comparison snapshot without loading image metadata."""
+        with self._lock:
+            return {row[0] for row in self.conn.execute(
+                "SELECT id FROM media WHERE media_type='image' AND missing=0"
+            )}
 
     def comparable_image_count(self):
         with self._lock:

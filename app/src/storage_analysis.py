@@ -1,5 +1,6 @@
 """Read-only media analyses. A committed change requires a separate settings request."""
-from collections import defaultdict
+from collections import Counter, defaultdict
+import os
 import random
 import tempfile
 from pathlib import Path
@@ -23,8 +24,47 @@ def _rows(db, cancel):
                 yield row
 
 
+_SKIP_LABELS = {
+    "attributes": "权限或文件属性无法保留",
+    "limits": "超出处理上限",
+    "metadata": "无法保留附加信息",
+    "unsupported": "格式或编码条件不符",
+    "verification": "无损校验未通过",
+    "savings": "缩小不足 10%",
+    "allocation": "磁盘占用未降低",
+    "unknown": "无法核对磁盘占用",
+    "changed": "文件已变化或有多个硬链接",
+    "conflict": "目标文件名已占用",
+    "error": "读取或编码失败",
+}
+
+
+def _trial(db, row, target, mode, quality, cancel):
+    source, before = media_storage.library_file(paths.from_rel(row["rel_path"]))
+    if before.st_nlink != 1 or before.st_size != row["file_size"]:
+        return 0, "changed"
+    target.touch(mode=0o600, exist_ok=False)
+    if not lossy_attributes.prepare_replacement(source, target):
+        return 0, "attributes"
+    ext, reason = smart_storage.encode_trial(source, target, row["media_type"], mode, quality, cancel.is_set)
+    if not ext:
+        return 0, reason
+    if ext != source.suffix.lower():
+        destination = source.with_suffix(ext)
+        if os.path.lexists(destination) or db.get_media_by_rel_path(paths.to_rel(destination)):
+            return 0, "conflict"
+    after = target.stat()
+    actual = media_storage.file_allocation(source, before)[0]
+    allocated = media_storage.file_allocation(target, after)[0]
+    if actual is None or allocated is None:
+        return 0, "unknown"
+    if allocated >= actual:
+        return 0, "allocation"
+    return before.st_size - after.st_size, None
+
+
 def estimate(db, mode, quality, cancel, progress):
-    """Sample each format independently, counting a rejected trial as zero savings."""
+    """Estimate per stratum, counting a rejected trial as zero savings."""
     samples = defaultdict(list)
     totals = defaultdict(int)
     counts = defaultdict(int)
@@ -34,17 +74,24 @@ def estimate(db, mode, quality, cancel, progress):
         if (row["lossy_sha256"] or not smart_storage.eligible_size(row["media_type"], row["file_size"]) or
                 not smart_storage.output_suffix(row["media_type"], suffix, mode)):
             continue
-        key = ".jpg" if suffix == ".jpeg" else suffix
+        fmt = ".jpg" if suffix == ".jpeg" else suffix
+        # Avoid letting a few large PNGs dominate the estimate for smaller
+        # ones. Reservoirs and bytes are independent for every size band.
+        band = 0
+        if fmt == ".png":
+            band = int(row["file_size"] >= 512 * 1024) + int(row["file_size"] >= 2 * 1024**2)
+        key = fmt, band
         counts[key] += 1
         totals[key] += row["file_size"]
-        limit = 2 if key in (".mp4", ".gif") else 6
+        limit = {".png": 4, ".gif": 3, ".mp4": 2, ".jpg": 6}[fmt]
         if len(samples[key]) < limit:
             samples[key].append(row)
         else:
             slot = rng.randrange(counts[key])
             if slot < limit:
                 samples[key][slot] = row
-    tested = saved = smaller = failed = 0
+    tested = saved = smaller = 0
+    skipped = Counter()
     total = sum(map(len, samples.values()))
     with tempfile.TemporaryDirectory(dir=paths.DATA_DIR, prefix=".mfm-estimate-") as temp:
         for key, rows in samples.items():
@@ -52,27 +99,21 @@ def estimate(db, mode, quality, cancel, progress):
             for row in rows:
                 if cancel.is_set():
                     return {"cancelled": True}
-                progress(tested, total, f"正在试压 {key} · {tested+1}/{total}")
+                progress(tested, total, f"正在试压 {key[0]} · {tested+1}/{total}")
                 tested += 1
                 sample_bytes += row["file_size"]
                 target = Path(temp) / f"trial-{tested}.tmp"
                 try:
-                    source, before = media_storage.library_file(paths.from_rel(row["rel_path"]))
-                    if before.st_nlink != 1 or before.st_size != row["file_size"]:
-                        continue
-                    target.touch(mode=0o600, exist_ok=False)
-                    if not lossy_attributes.prepare_replacement(source, target):
-                        continue
-                    ext = smart_storage.encode(source, target, row["media_type"], mode, quality, cancel.is_set)
-                    if not ext or (ext != source.suffix.lower() and source.with_suffix(ext).exists()):
-                        continue
-                    actual = media_storage.file_allocation(source, before)[0]
-                    allocated = media_storage.file_allocation(target, target.stat())[0]
-                    if actual is not None and allocated is not None and allocated < actual:
-                        reduction += before.st_size - target.stat().st_size
+                    delta, reason = _trial(db, row, target, mode, quality, cancel)
+                    if cancel.is_set() or reason == "cancelled":
+                        return {"cancelled": True}
+                    if reason:
+                        skipped[reason] += 1
+                    else:
+                        reduction += delta
                         smaller += 1
                 except (OSError, ValueError, RuntimeError):
-                    failed += 1
+                    skipped["error"] += 1
                 finally:
                     target.unlink(missing_ok=True)
             saved += round(totals[key] * reduction / sample_bytes)
@@ -84,10 +125,18 @@ def estimate(db, mode, quality, cancel, progress):
         size = f"{saved/1024**2:.2f} MB"
     else:
         size = f"{saved/1024:.1f} KB" if saved else "0 B"
-    message = f"{label} · 候选 {sum(counts.values())} 项，抽样 {tested} 项，达标 {smaller} 项。预计文件可减小约 {size}。"
-    if failed:
-        message += f"读取失败 {failed} 项。"
-    return dict(estimated_bytes=saved, samples=tested, eligible=sum(counts.values()), mode=mode,
+    eligible = sum(counts.values())
+    message = f"{label} · 候选 {eligible} 项，抽样 {tested} 项，达标 {smaller} 项。"
+    if smaller:
+        message += f"预计文件可减小约 {size}。"
+    elif not eligible:
+        message += "没有符合格式和大小要求的待处理文件。"
+    elif tested < eligible:
+        message += "样本中没有达标文件，未抽到的文件仍可能节省空间。"
+    if skipped:
+        message += "跳过原因包括" + "、".join(f"{_SKIP_LABELS[k]} {n} 项" for k, n in skipped.most_common()) + "。"
+    return dict(estimated_bytes=saved, samples=tested, eligible=eligible, mode=mode,
+                qualified=smaller, skipped=dict(skipped),
                 quality=quality, group_message=message, cancelled=cancel.is_set())
 
 
@@ -127,3 +176,45 @@ def pixel_page(db, pages, index):
     items = [dict(id=r["id"], name=r["original_name"], format=Path(r["rel_path"]).suffix,
                   size=r["lossy_size"] or r["file_size"]) for r in rows if r["media_type"] == "image"]
     return dict(group=group, items=items, pages=len(pages), page=index)
+
+
+def comparison_page(db, result, index):
+    """Keep small groups together. Large groups continue on the next page."""
+    if "pixel_pages" in result:
+        merged = defaultdict(list)
+        for number, ids in result["pixel_pages"]:
+            merged[number].extend(ids)
+        groups = merged.values()
+    else:
+        groups = ([row["id"] for row in group] for group in result["groups"])
+
+    available = db.available_image_ids()
+    pages, page = [], []
+    count = total = used = 0
+    for group in groups:
+        live = [mid for mid in group if mid in available]
+        if len(live) < 2:
+            continue
+        count += 1
+        total += len(live)
+        for start in range(0, len(live), 60):
+            part = live[start:start+60]
+            if len(page) == 10 or used + len(part) > 60:
+                pages.append(page)
+                page, used = [], 0
+            page.append((count, len(live), start, part))
+            used += len(part)
+    if page:
+        pages.append(page)
+    index = max(0, min(index, len(pages)-1))
+    current = pages[index] if pages else []
+    rows = db.get_media_many([mid for _, _, _, part in current for mid in part])
+    items = {r["id"]: dict(id=r["id"], name=r["original_name"], alias=r["alias"],
+                           format=Path(r["rel_path"]).suffix.lstrip(".").upper(),
+                           size=r["lossy_size"] or r["file_size"], width=r["width"],
+                           height=r["height"], favorite=bool(r["favorite"]))
+             for r in rows if r["media_type"] == "image" and not r["missing"]}
+    return dict(total=total, count=count, page=index, pages=len(pages), threshold=result.get("threshold"),
+                groups=[dict(number=n, total=length, start=start,
+                             items=[items[mid] for mid in part if mid in items])
+                        for n, length, start, part in current])

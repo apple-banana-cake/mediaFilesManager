@@ -32,52 +32,69 @@ def eligible_size(kind, size):
 
 
 def _png(source, image, target):
-    if (image.format != "PNG" or image.n_frames != 1 or not codec._png_options(source, image)
-            or set(image.info) - {"icc_profile", "exif"} or image.getexif().get(274, 1) != 1):
-        return False
+    """Write a verified WebP, or return the reason for keeping the source."""
+    if image.format != "PNG" or image.n_frames != 1:
+        return "unsupported"
+    options = codec._png_options(source, image, allow_palette=True)
+    if not options:
+        return "unsupported"
+    # Text keys can collide with Pillow's built-in fields (e.g. transparency).
+    # Reject non-transferable chunks before decoding the full raster.
+    if options["pnginfo"].chunks or "dpi" in options or image.getexif().get(274, 1) != 1:
+        return "metadata"
     image.load()
-    if set(image.info) - {"icc_profile", "exif"}:
-        return False
-    image.save(target, "WEBP", lossless=True, exact=True, method=6, **image.info)
+    metadata = {k: image.info[k] for k in ("icc_profile", "exif") if k in image.info}
+    extra = image.info.keys() - metadata.keys()
+    if extra and not (image.mode == "P" and extra == {"transparency"}):
+        return "metadata"
+    pixels = image.convert("RGBA") if image.mode == "P" else image
+    pixels.save(target, "WEBP", lossless=True, exact=True, method=6, **metadata)
     with Image.open(target) as decoded:
-        return (decoded.format == "WEBP" and decoded.size == image.size and decoded.n_frames == 1
-                and all(decoded.info.get(k) == v for k, v in image.info.items())
-                and decoded.convert(image.mode).tobytes() == image.tobytes())
+        if (decoded.format != "WEBP" or decoded.size != image.size or decoded.n_frames != 1
+                or any(decoded.info.get(k) != v for k, v in metadata.items())):
+            return "verification"
+        for y in range(0, pixels.height, 256):
+            box = (0, y, pixels.width, min(y + 256, pixels.height))
+            if decoded.crop(box).convert("RGBA").tobytes() != pixels.crop(box).convert("RGBA").tobytes():
+                return "verification"
+    return None
 
 
 def _gif(image, target, cancelled):
     if image.format != "GIF" or image.info.get("loop") != 0:
-        return False
+        return "unsupported"
     frames, delays = [], []
     for index in range(MAX_FRAMES + 1):
         if cancelled():
-            return False
+            return "cancelled"
         try:
             image.seek(index)
         except EOFError:
             break
-        if (index == MAX_FRAMES or image.width * image.height * (index + 1) > MAX_ANIMATION_PIXELS
-                or set(image.info) - {"version", "background", "extension", "loop", "duration", "transparency"}
-                or image.info.get("duration", 0) < 20):
-            return False
+        if index == MAX_FRAMES or image.width * image.height * (index + 1) > MAX_ANIMATION_PIXELS:
+            return "limits"
+        if set(image.info) - {"version", "background", "extension", "loop", "duration", "transparency"}:
+            return "metadata"
+        if image.info.get("duration", 0) < 20:
+            return "unsupported"
         frames.append(image.convert("RGBA"))
         delays.append(image.info["duration"])
     if len(frames) < 2:
-        return False
+        return "unsupported"
     frames[0].save(target, "WEBP", save_all=True, append_images=frames[1:], loop=0,
                    duration=delays, lossless=True, exact=True, method=4)
     with Image.open(target) as decoded:
         if decoded.n_frames != len(frames) or decoded.info.get("loop") != 0:
-            return False
+            return "verification"
         for i, frame in enumerate(frames):
             if cancelled():
-                return False
+                return "cancelled"
             decoded.seek(i)
             rgba = decoded.convert("RGBA")
             if (rgba.size != frame.size or rgba.tobytes() != frame.tobytes()
                     or decoded.info.get("duration") != delays[i]):
-                return False
-    return True
+                return "verification"
+    return None
 
 
 def _jpeg(source, image, target, quality):
@@ -115,29 +132,36 @@ def _jpeg(source, image, target, quality):
 
 def encode(source, target, kind, mode, quality, cancelled):
     """Return a validated extension or None. Only the caller may install the output."""
+    return encode_trial(source, target, kind, mode, quality, cancelled)[0]
+
+
+def encode_trial(source, target, kind, mode, quality, cancelled):
+    """Share the install checks with the estimator and expose only a reason code."""
     ext = output_suffix(kind, source.suffix, mode)
     size = source.stat().st_size
     if not ext or not eligible_size(kind, size) or cancelled():
-        return None
+        return None, "unsupported"
     try:
         if ext == ".mp4":
-            valid = codec._video_candidate(source, target, cancelled, quality)
+            reason = None if codec._video_candidate(source, target, cancelled, quality) else "unsupported"
         else:
             with Image.open(source) as image:
                 if image.width * image.height > codec.MAX_PIXELS:
-                    return None
+                    return None, "limits"
                 if ext == ".avif":
-                    valid = _jpeg(source, image, target, quality)
+                    reason = None if _jpeg(source, image, target, quality) else "unsupported"
                 elif kind == "animation":
-                    valid = _gif(image, target, cancelled)
+                    reason = _gif(image, target, cancelled)
                 else:
-                    valid = _png(source, image, target)
-        if valid and not cancelled() and 0 < target.stat().st_size * 10 <= size * 9:
-            return ext
+                    reason = _png(source, image, target)
+        if reason or cancelled():
+            return None, reason or "cancelled"
+        if not 0 < target.stat().st_size * 10 <= size * 9:
+            return None, "savings"
+        return ext, None
     except (Image.DecompressionBombError, OSError, ValueError, KeyError, TypeError, SyntaxError,
-            EOFError, OverflowError, struct.error):
-        pass
-    return None
+            EOFError, OverflowError, IndexError, struct.error):
+        return None, "error"
 
 
 def pixel_digest(path: Path):

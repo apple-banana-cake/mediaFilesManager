@@ -12,7 +12,7 @@ from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = [ROOT / "AGENTS.md"] + sorted(
-    guide for directory in ("app", "testProject", "docs")
+    guide for directory in ("app", "android", "testProject", "docs")
     for guide in (ROOT / directory).rglob("AGENTS.md")
 )
 
@@ -74,6 +74,10 @@ class InstructionTests(unittest.TestCase):
             for path, fragment in references(document):
                 with self.subTest(document=str(document.relative_to(ROOT)), target=str(path), anchor=fragment):
                     self.assertTrue(path.exists(), str(path))
+                    if fragment and path == ROOT / "app/src/web/static/guide.html":
+                        topics = path.with_name("guide-content.js").read_text(encoding="utf-8-sig")
+                        self.assertIn(fragment, re.findall(r"(?:id:\s*|guideRecipe\()['\"]([\w-]+)", topics))
+                        continue
                     if fragment:
                         self.assertEqual(path.suffix, ".md")
                         self.assertIn(fragment, anchors(path))
@@ -88,7 +92,7 @@ class InstructionTests(unittest.TestCase):
 
     def test_mandatory_rules_are_in_the_applicable_guides(self):
         required = {
-            "AGENTS.md": ("真实 \x60data/\x60", "沿途", "不重复加载"),
+            "AGENTS.md": ("真实 \x60data/\x60", "沿途", "不重复加载", "同步实现并验证 Android 手机端"),
             "app/src/AGENTS.md": ("db.py", "RLock", "WAL", "casefold", "回收站", "closed"),
             "app/src/web/AGENTS.md": ("确认保存", "回滚", "Host/Origin/token", "纯文本", "前端"),
             "app/extension/AGENTS.md": ("urls.original", "name=orig", "无损 WebP", "不采集评论", "Cookie"),
@@ -130,6 +134,9 @@ class InstructionTests(unittest.TestCase):
                 print("  read: " + ", ".join(sorted(str(p.relative_to(ROOT)) + "#" + anchor for p, anchor in selected)))
 
     def test_explicit_cross_directory_rule_triggers(self):
+        chain, selected = select_routes(["android/assets/phone.js", "app/src/mobile.py"], [("AGENTS.md", "Android 客户端")])
+        self.assertEqual(chain, [ROOT / "AGENTS.md", ROOT / "app/src/AGENTS.md"])
+        self.assertEqual(selected, {(ROOT / "docs/architecture.md", "android-连接"), (ROOT / "user-guide.md", "android-手机")})
         chain, _ = select_routes(["app/main.py"], [("AGENTS.md", "启动退出")])
         self.assertEqual(chain, [ROOT / "AGENTS.md", ROOT / "app/src/AGENTS.md"])
         chain, _ = select_routes(["app/src/web/capture.py"], [("app/src/web/AGENTS.md", "capture.py")])

@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from PIL import Image
@@ -81,6 +82,40 @@ class PhoneTests(unittest.TestCase):
         self.request("/phone/pair", body, 403, auth=False)
         self.assertNotIn(verifier, str(self.control("status")))
         return verifier[:16]
+
+    @staticmethod
+    def release(folder, code=5, package="cn.mfm.library"):
+        target=folder / "dist/MediaFilesManager.apk"
+        target.parent.mkdir(exist_ok=True)
+        with zipfile.ZipFile(target, "w") as apk:
+            apk.writestr("assets/release.json", json.dumps(dict(code=code,version="1.4",package=package)))
+            apk.writestr("AndroidManifest.xml",b"fixture")
+        return target
+
+    def test_paired_android_update_checks_current_package_and_revocation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(paths,"BASE_DIR",Path(tmp)):
+            self.request("/phone/update",status=403,auth=False)
+            device=self.pair()
+            self.assertEqual(self.request("/phone/update"),{})
+            target=self.release(Path(tmp))
+            blob=target.read_bytes()
+            digest=hashlib.sha256(blob).hexdigest()
+            self.assertEqual(self.request("/phone/update"),dict(code=5,version="1.4",size=len(blob),sha256=digest))
+            uri="/phone/update.apk?sha256="+digest
+            self.request(uri,status=403,auth=False)
+            self.request("/phone/update.apk",status=404)
+            self.request("/phone/update.apk/../release.json",status=403)
+            self.assertEqual(self.request(uri),blob)
+            self.release(Path(tmp),code=6)
+            self.request(uri,status=404)
+            for code,package in ((0,"cn.mfm.library"),(5,"other.app")):
+                self.release(Path(tmp),code,package)
+                self.request("/phone/update",status=400)
+            target.write_bytes(b"incomplete")
+            self.request("/phone/update",status=400)
+            self.control("revoke",id=device)
+            self.request("/phone/update",status=403)
+            self.request(uri,status=403)
 
     def test_device_lifecycle(self):
         self.request("/api/bootstrap", status=403, auth=False)
@@ -230,10 +265,12 @@ class PhoneTests(unittest.TestCase):
             subprocess.run([jdk / ("javac" + apk.EXE), "-encoding", "UTF-8", "-classpath", platform,
                             "-d", tmp, root / "android/src/cn/mfm/library/Connection.java",
                             root / "testProject/PhoneTransport.java"], check=True)
-            subprocess.run([jdk / ("java" + apk.EXE), "-classpath", tmp + os.pathsep + str(platform),
-                            "cn.mfm.library.PhoneTransport", "127.0.0.1:" + str(self.access.listener.server_port),
-                            self.access.pin], input=self.control("pair")["code"] + "\n", text=True,
-                           check=True, timeout=30)
+            with patch.object(paths,"BASE_DIR",Path(tmp)):
+                package=self.release(Path(tmp)).read_bytes()
+                subprocess.run([jdk / ("java" + apk.EXE), "-classpath", tmp + os.pathsep + str(platform),
+                                "cn.mfm.library.PhoneTransport", "127.0.0.1:" + str(self.access.listener.server_port),
+                                self.access.pin,hashlib.sha256(package).hexdigest(),str(len(package))],
+                               input=self.control("pair")["code"] + "\n", text=True, check=True, timeout=30)
 
     def test_smart_storage_offline_manifest_and_ranges(self):
         from src import settings
@@ -253,13 +290,18 @@ class PhoneTests(unittest.TestCase):
         self.assertEqual((item["mime"], item["file_size"]), ("image/webp", len(data)))
         self.assertEqual(item["digest"], hashlib.sha256(data).hexdigest())
         self.assertEqual(self.request(f"/media/{mid}", status=206, Range="bytes=0-19"), data[:20])
-        self.request("/api/storage/pixels", {}, 403)
+        self.request("/api/storage/estimate", {}, 403)
         self.request("/api/settings", {"media_encoding":"compact", "encoding_confirmed":True}, 403)
 
     def test_separate_authority(self):
         self.pair()
+        self.assertIn("comparable_images", self.request("/api/similar"))
+        self.request("/api/storage/pixels?review=1", status=403)
+        self.assertEqual(self.request("/api/tools/picker?tool=lookup")["total"], 0)
+        self.request("/api/tools/page?id=abc", status=403)
+        self.request("/api/tools/run", {}, 400)
         for path in ("/api/mobile", "/api/shutdown", "/api/config/import", "/api/bridge/pair",
-                     "/api/ai/save", "/api/reveal-file", "/api/capture/request", "/api/scan"):
+                     "/api/ai/save", "/api/ai/rules", "/api/reveal-file", "/api/capture/request", "/api/scan"):
             self.request(path, {}, 403)
         for path in ("/", "/bridge/status", "/api/health", "/api/logs", "/api/capture/status", "/staged/1/a"):
             self.request(path, status=403)
@@ -277,6 +319,57 @@ class PhoneTests(unittest.TestCase):
         self.request("/api/upload/file?id="+other["upload_id"]+"&name=a.png", b"bad", 403)
         self.request("/api/upload/discard", other, 403)
         self.service.release_upload(other["upload_id"])
+
+    def test_phone_tools_and_device_isolation(self):
+        self.pair()
+        other = self.token
+        self.token = secrets.token_hex(32)
+        self.pair()
+        mine = self.token
+        buf = io.BytesIO()
+        Image.new("RGB", (40, 80), "#34a897").save(buf, "PNG")
+        image = buf.getvalue()
+        src = paths.MEDIA_DIR / "cloud.png"
+        src.write_bytes(image)
+        mid = self.db.insert_media(src.name, paths.to_rel(src), src.name, "image", len(image), 40, 80)
+        self.assertEqual(self.request("/api/tools/picker?tool=compare")["items"][0]["id"], mid)
+
+        def submit(tool, inputs, raw=b"", status=200):
+            header = json.dumps(dict(tool=tool, inputs=inputs)).encode()
+            return self.request("/api/tools/run", len(header).to_bytes(4, "big") + header + raw, status,
+                                **{"Content-Type": "application/octet-stream"})
+
+        submit("compare", [mid, dict(bytes=len(image)+1)], image, 400)
+        self.request("/api/tools/run", image, 403, auth=False)
+        ticket = submit("compare", [mid, dict(name="local.png", bytes=len(image))], image)
+        result = self.task(ticket)
+        for path in result["views"]:
+            self.assertTrue(self.request(path).startswith(b"\x89PNG"))
+        tid = ticket["task_id"]
+        self.request(f"/download/{tid}/page-0.json", status=403)
+        self.request("/api/source-clip", {"id":mid}, 404)
+        analog = submit("audit", [])
+        self.task(analog)
+        pixels = self.request("/api/storage/pixels", {})
+        self.task(pixels)
+        review = "/api/storage/pixels?review=1&id="+pixels["task_id"]
+        self.assertIn("groups", self.request(review))
+        self.request("/api/storage/pixels?id="+pixels["task_id"], status=403)
+        self.token = other
+        self.request(review, status=403)
+        self.request("/api/tools/page?id="+analog["task_id"], status=403)
+        self.request("/api/phone/tool-copy", {"id":tid}, 403)
+        self.request("/api/task/cancel", {"id":tid}, 403)
+        self.assertNotIn("result", self.request("/api/tasks?id="+tid)["items"][0])
+        for path in result["views"]:
+            self.request(path, status=403)
+        self.token = mine
+        draft = self.request("/api/phone/tool-copy", {"id":tid})
+        self.assertTrue(draft["upload_id"].startswith("pc-"))
+        self.assertEqual(len(self.request("/api/editor/upload", draft)["items"]), 1)
+        self.request("/api/upload/discard", draft)
+        self.assertEqual(self.request("/api/media")["total"], 1)
+        self.assertEqual(src.read_bytes(), image)
 
     def task(self, result):
         for _ in range(300):

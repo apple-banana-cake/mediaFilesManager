@@ -51,7 +51,7 @@ export function createViews({esc, icon, title}) {
   const select = (name, text, items, value) => `<label class="rv-select"><span>${text}</span><select data-rfield="${name}" aria-label="${text}">${items.map(([key, name]) => `<option value="${esc(key)}"${String(key) === String(value ?? '') ? ' selected' : ''}>${esc(name)}</option>`).join('')}</select></label>`;
 
   function search(value, placeholder) {
-    return `<form class="rv-search" data-rsearch>${icon('search')}<input type="search" name="q" value="${esc(value)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"><button type="submit">搜索</button></form>`;
+    return `<form class="rv-search" data-rsearch>${icon('search')}<input type="search" name="q" autocomplete="off" spellcheck="false" value="${esc(value)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"><button type="submit">搜索</button></form>`;
   }
 
   function nav(mode) {

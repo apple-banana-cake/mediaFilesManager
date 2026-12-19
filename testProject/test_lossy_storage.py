@@ -13,6 +13,41 @@ from src import lossy_attributes, lossy_storage as codec, paths, smart_storage
 
 
 class SmartEncoding(unittest.TestCase):
+    def test_palette_png_keeps_transparency_and_hidden_colors(self):
+        source, target = paths.MEDIA_DIR / "palette.png", paths.MEDIA_DIR / "palette.tmp"
+        pic = Image.new("P", (384, 256))
+        pic.putpalette([10, 20, 30, 255, 80, 0, 12, 34, 56, 80, 90, 100])
+        pic.putdata([0, 1, 2, 3] * (pic.width * pic.height // 4))
+        for bits in (2, 8):
+            pic.save(source, bits=bits, transparency=bytes([0, 127, 255, 0]), compress_level=0)
+            with Image.open(source) as original:
+                pixels = original.convert("RGBA").tobytes()
+                self.assertIsNone(codec._png_options(source, original))  # legacy lossy path
+            for mode in ("smart", "compact"):
+                self.assertEqual(smart_storage.encode(source, target, "image", mode, "high", lambda: False), ".webp")
+                with Image.open(target) as decoded:
+                    self.assertEqual(decoded.convert("RGBA").tobytes(), pixels)
+        info = PngImagePlugin.PngInfo()
+        info.add_text("note", "must survive")
+        pic.save(source, pnginfo=info, compress_level=0)
+        self.assertEqual(smart_storage.encode_trial(source, target, "image", "smart", "high", lambda: False),
+                         (None, "metadata"))
+
+    def test_smart_checks_last_pixel_and_size_threshold(self):
+        source, target = paths.MEDIA_DIR / "last.png", paths.MEDIA_DIR / "last.tmp"
+        original = Image.new("RGB", (240, 300), "red")
+        original.save(source, compress_level=0)
+        different = original.convert("RGBA")
+        different.putpixel((239, 299), (255, 0, 0, 0))
+        different.save(target, "WEBP", lossless=True, exact=True)
+        with patch.object(Image.Image, "save"):
+            self.assertEqual(smart_storage.encode_trial(source, target, "image", "smart", "high", lambda: False),
+                             (None, "verification"))
+        noise = random.Random(11).randbytes(240 * 300 * 3)
+        Image.frombytes("RGB", (240, 300), noise).save(source)
+        self.assertEqual(smart_storage.encode_trial(source, target, "image", "smart", "high", lambda: False),
+                         (None, "savings"))
+
     def test_keep_alpha_and_skip_unrepresentable_png_metadata(self):
         source, target = paths.MEDIA_DIR / "alpha.png", paths.MEDIA_DIR / "alpha.out"
         pic = Image.linear_gradient("L").resize((320, 240)).convert("RGBA")
@@ -96,6 +131,23 @@ class ReplacementAttributes(unittest.TestCase):
             self.skipTest("fixture filesystem virtualizes custom DACLs")
         self.assertTrue(lossy_attributes.prepare_replacement(self.source, self.candidate))
         self.assertEqual(lossy_attributes._security_descriptor(str(self.candidate)).raw, original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows inherited DACL")
+    def test_inherited_dacl_survives_different_staging_parent(self):
+        folder = paths.MEDIA_DIR / "inherited"
+        folder.mkdir()
+        self.addCleanup(folder.rmdir)
+        subprocess.run(["icacls", str(folder), "/grant:r", "*S-1-5-32-545:(OI)(CI)(R)"],
+                       stdout=subprocess.DEVNULL, check=True)
+        source = folder / "original"
+        source.write_bytes(b"test")
+        self.addCleanup(source.unlink)
+        original = lossy_attributes._security_descriptor(str(source)).raw
+        if original == lossy_attributes._security_descriptor(str(self.candidate)).raw:
+            self.skipTest("fixture filesystem virtualizes inherited DACLs")
+        self.assertTrue(lossy_attributes.prepare_replacement(source, self.candidate))
+        self.assertEqual(lossy_attributes._security_descriptor(str(self.candidate)).raw, original)
+        self.assertEqual(lossy_attributes._security_descriptor(str(source)).raw, original)
 
 
 class ImageCandidates(unittest.TestCase):

@@ -30,8 +30,8 @@ if os.name == "nt":
     _get_sd = _api(_advapi, "GetFileSecurityW", wt.BOOL, wt.LPCWSTR, wt.DWORD, ct.c_void_p, wt.DWORD, _dword_p)
     _get_dacl = _api(_advapi, "GetSecurityDescriptorDacl", wt.BOOL, ct.c_void_p, ct.POINTER(wt.BOOL),
                      ct.POINTER(ct.c_void_p), ct.POINTER(wt.BOOL))
-    _set_named = _api(_advapi, "SetNamedSecurityInfoW", wt.DWORD, wt.LPWSTR, ct.c_int, wt.DWORD,
-                      ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_void_p)
+    _set_file_sd = _api(_advapi, "SetFileSecurityW", wt.BOOL, wt.LPCWSTR, wt.DWORD, ct.c_void_p)
+    _set_control = _api(_advapi, "SetSecurityDescriptorControl", wt.BOOL, ct.c_void_p, wt.WORD, wt.WORD)
     _sd_control = _api(_advapi, "GetSecurityDescriptorControl", wt.BOOL, ct.c_void_p,
                        ct.POINTER(wt.WORD), _dword_p)
     _open = _api(_kernel, "CreateFileW", wt.HANDLE, wt.LPCWSTR, wt.DWORD, wt.DWORD,
@@ -78,12 +78,17 @@ if os.name == "nt":
         control, revision = wt.WORD(), wt.DWORD()
         if not _sd_control(original, ct.byref(control), ct.byref(revision)):
             return False
-        # Keep explicit and inherited ACLs distinct (SE_DACL_PROTECTED).
-        protection = 0x80000000 if control.value & 0x1000 else 0x20000000
         dacl, present, defaulted = ct.c_void_p(), wt.BOOL(), wt.BOOL()
         if not _get_dacl(original, ct.byref(present), ct.byref(dacl), ct.byref(defaulted)) or not present:
             return False
-        if _set_named(candidate, 1, 0x04 | protection, None, None, dacl, None) != 0:
+        # SetNamedSecurityInfo re-inherits from the staging folder, which can
+        # have a different DACL (notably a private TemporaryDirectory). Copy
+        # the file's DACL as a unit. Request auto-inheritance only when the
+        # source already has SE_DACL_AUTO_INHERITED, and verify the full result.
+        descriptor = ct.create_string_buffer(original.raw, len(original))
+        if control.value & 0x0400 and not _set_control(descriptor, 0x0100, 0x0100):
+            return False
+        if not _set_file_sd(candidate, 0x04, descriptor):
             return False
         current = _security_descriptor(candidate)
         # Do not install if ownership, label or access rules differ.

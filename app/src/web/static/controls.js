@@ -3,7 +3,7 @@ import {applyCategoryColor} from '/media-meta.js';
 const instances = new WeakMap();
 const optionSources = new WeakMap();
 const popupMaxHeight = 320;
-const optionHeight = 32;
+const onPhone = () => document.documentElement.classList.contains("android");
 let serial = 0;
 let activePopup = null;
 let closeHelp = null;
@@ -180,8 +180,58 @@ export function observeHelpTips() {
   new MutationObserver(()=>{if(anchor&&(!anchor.isConnected||!anchor.getClientRects().length))close();}).observe(document.body,{childList:true,subtree:true});
 }
 
+// WebView can fire both resize events during one keyboard animation. Keep the
+// same field (including the IME's composition and caret) throughout the change.
+function followKeyboard(place) {
+  const viewport = window.visualViewport;
+  window.addEventListener("resize", place);
+  viewport?.addEventListener("resize", place);
+  viewport?.addEventListener("scroll", place);
+  return () => {
+    window.removeEventListener("resize", place);
+    viewport?.removeEventListener("resize", place);
+    viewport?.removeEventListener("scroll", place);
+  };
+}
+
+function filterInput(input, update) {
+  let composing = false;
+  input.addEventListener("compositionstart", () => { composing = true; });
+  input.addEventListener("compositionend", () => { composing = false; update(); });
+  input.addEventListener("input", event => { if (!composing && !event.isComposing) update(); });
+  return () => composing;
+}
+
+function phoneChoices(panel, close) {
+  activePopup?.();
+  document.body.append(panel);
+  const place = () => {
+    const viewport = window.visualViewport;
+    const height = Math.min(window.innerHeight, viewport?.height ?? window.innerHeight);
+    panel.style.maxHeight = Math.max(0, height - 12) + "px";
+    panel.style.bottom = Math.max(0, window.innerHeight - height - (viewport?.offsetTop || 0)) + "px";
+  };
+  place();
+  const stop = followKeyboard(place);
+  panel.addEventListener("cancel", event => { event.preventDefault(); close(true); });
+  panel.addEventListener("click", event => {
+    if (event.target !== panel) return;
+    const rect = panel.getBoundingClientRect();
+    if (event.clientY < rect.top || event.clientX < rect.left || event.clientX > rect.right) close(true);
+  });
+  panel.showModal();
+  activePopup = close;
+  return () => {
+    stop();
+    panel.close();
+    panel.remove();
+    if (activePopup === close) activePopup = null;
+  };
+}
+
 function popup(anchor, panel, close) {
   activePopup?.();
+  const phone = onPhone();
   panel.setAttribute("popover", "manual");
   // A modal dialog makes content outside it inert, including popover inputs.
   (anchor.closest('dialog[open]')||document.body).append(panel);
@@ -190,6 +240,16 @@ function popup(anchor, panel, close) {
     const rect=anchor.getBoundingClientRect(),width=Math.min(Math.max(rect.width,240),window.innerWidth-16);
     panel.style.width=`${width}px`;
     panel.style.left=`${Math.max(8,Math.min(rect.left,window.innerWidth-width-8))}px`;
+    if (phone) {
+      const top = window.visualViewport?.offsetTop || 0;
+      const bottom = Math.min(window.innerHeight, top + (window.visualViewport?.height ?? window.innerHeight));
+      const above = rect.top - top - 12, below = bottom - rect.bottom - 12;
+      const down = below >= 160 || below >= above;
+      panel.style.maxHeight = Math.max(0, Math.min(popupMaxHeight, down ? below : above)) + "px";
+      panel.style.top = down ? Math.max(top + 8, rect.bottom + 4) + "px" : "";
+      panel.style.bottom = down ? "" : Math.max(window.innerHeight - bottom + 8, window.innerHeight - rect.top + 4) + "px";
+      return;
+    }
     const below=window.innerHeight-rect.bottom-12;
     panel.style.maxHeight=`${Math.max(100,Math.min(popupMaxHeight,below>160?below:rect.top-12))}px`;
     panel.style.top=below>160?`${rect.bottom+4}px`:'';
@@ -215,12 +275,14 @@ function popup(anchor, panel, close) {
     place();
   };
   document.addEventListener("scroll", moved, true);
-  window.addEventListener("resize", moved);
+  const stop = phone ? followKeyboard(place) : null;
+  if (!phone) window.addEventListener("resize", moved);
   const dispose = () => {
     panel.hidePopover();
     panel.remove();
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("scroll", moved, true);
+    stop?.();
     window.removeEventListener("resize", moved);
     if (activePopup === close) activePopup = null;
   };
@@ -230,6 +292,7 @@ function popup(anchor, panel, close) {
 
 function enhance(select) {
   if (instances.has(select)) return instances.get(select);
+  const phone = onPhone(), optionHeight = phone ? 40 : 32;
   select.hidden = true;
   const host = document.createElement("span");
   host.className = "select-control";
@@ -249,7 +312,7 @@ function enhance(select) {
   trigger.append(valueLabel, arrow);
   host.append(trigger);
   select.after(host);
-  let panel, list, scrollContent, dispose, optionAt;
+  let panel, list, scrollContent, dispose, optionAt, pending, composing;
   let active = 0, typed = "", typedAt = 0, optionCount = 0, renderedStart = -1;
   const listId = `select-options-${++serial}`;
   trigger.setAttribute("aria-controls", listId);
@@ -273,6 +336,7 @@ function enhance(select) {
   function close(focus = false) {
     if (!panel) return;
     dispose(); panel = list = scrollContent = optionAt = dispose = null;
+    pending = composing = null;
     trigger.setAttribute("aria-expanded", "false");
     trigger.removeAttribute("aria-activedescendant");
     if (focus && trigger.isConnected) trigger.focus({preventScroll: true});
@@ -310,8 +374,9 @@ function enhance(select) {
       item.id = `${listId}-${index}`;
       item.className = "select-option";
       item.setAttribute("role", "option");
-      item.setAttribute("aria-selected", String(optionSources.has(select) ? option.value === select.value : option.selected));
-      item.textContent = `${select.multiple ? option.selected ? "☑ " : "☐ " : ""}${option.text}`;
+      const selected = pending ? pending.has(option.value) : optionSources.has(select) ? option.value === select.value : option.selected;
+      item.setAttribute("aria-selected", String(selected));
+      item.textContent = `${select.multiple ? selected ? "☑ " : "☐ " : ""}${option.text}`;
       if(option.dataset.categoryName!==undefined)applyCategoryColor(item,option.dataset.categoryName,option.dataset.categoryColor);
       if (scrollContent) {
         item.title = option.title || option.text;
@@ -363,6 +428,13 @@ function enhance(select) {
     const option = optionAt(index);
     if (select.multiple) {
       active = index;
+      if (pending) {
+        if (pending.has(option.value)) pending.delete(option.value);
+        else pending.add(option.value);
+        panel.querySelector(".choices-apply").textContent = `完成 (${pending.size})`;
+        draw(panel.querySelector("input").value);
+        return;
+      }
       option.selected = !option.selected;
     }
     else {
@@ -376,21 +448,46 @@ function enhance(select) {
   function open() {
     if (panel) return;
     const scrollable = optionSources.has(select) || select.options.length > 100;
-    panel = document.createElement("div");
+    panel = document.createElement(phone ? "dialog" : "div");
     panel.className = "select-popup";
+    if (phone) {
+      panel.setAttribute("aria-label", label);
+      const head = document.createElement("div");
+      head.className = "choices-head";
+      head.innerHTML = '<strong></strong><button type="button" autofocus aria-label="关闭选择列表">×</button>';
+      head.firstChild.textContent = label;
+      head.lastChild.onclick = () => close(true);
+      // Changing a filter navigates the library. Apply the whole selection once.
+      if (select.multiple) {
+        pending = new Set([...select.selectedOptions].map(option => option.value));
+        const apply = document.createElement("button");
+        apply.className = "choices-apply";
+        apply.type = "button";
+        apply.textContent = `完成 (${pending.size})`;
+        apply.onclick = () => {
+          for (const option of select.options) option.selected = pending.has(option.value);
+          close(true);
+          select.dispatchEvent(new Event("change", {bubbles:true}));
+        };
+        head.append(apply);
+      }
+      panel.append(head);
+    }
     if (scrollable || select.options.length > 8 || select.multiple) {
       const search = document.createElement("input");
       search.type = "search";
+      search.autocomplete = "off";
       search.placeholder = select.dataset.searchPlaceholder || "输入查找";
       search.setAttribute("aria-label", select.dataset.searchPlaceholder || `查找${label}`);
       search.setAttribute("role", "combobox");
       search.setAttribute("aria-expanded", "true");
       search.setAttribute("aria-controls", listId);
-      search.oninput = () => {
+      composing = filterInput(search, () => {
+        if (!panel?.contains(search)) return;
         active = 0;
         if (scrollContent) list.scrollTop = 0;
         draw(search.value);
-      };
+      });
       panel.append(search);
     }
     list = document.createElement("div");
@@ -408,13 +505,14 @@ function enhance(select) {
       list.addEventListener("scroll", () => highlight(false));
     }
     panel.addEventListener("keydown", keydown);
-    dispose = popup(trigger, panel, close);
+    dispose = phone ? phoneChoices(panel, close) : popup(trigger, panel, close);
     trigger.setAttribute("aria-expanded", "true");
     draw("", true);
-    panel.querySelector("input")?.focus();
+    if (!phone) panel.querySelector("input")?.focus();
   }
   function keydown(event) {
-    if(event.isComposing||event.keyCode===229)return;
+    if(event.isComposing||event.keyCode===229||composing?.())return;
+    if (phone && panel && (event.key === "Tab" || (event.target.matches("button") && event.key === "Enter"))) return;
     if (scrollContent && ["PageUp","PageDown"].includes(event.key)) {
       event.preventDefault();
       const step = Math.max(1, Math.floor(list.clientHeight / optionHeight));
@@ -524,11 +622,12 @@ export function categoryInput(input, categories) {
     }
     if (panel.children[active]) input.setAttribute("aria-activedescendant", panel.children[active].id);
   }
-  input.addEventListener("input", draw);
+  const composing = filterInput(input, draw);
   input.addEventListener("focus", draw);
-  input.addEventListener("blur", () => setTimeout(() => {if (!panel?.contains(document.activeElement)) close();}, 0));
+  if (onPhone()) input.addEventListener("click", () => { if (!panel && !composing()) draw(); });
+  input.addEventListener("blur", () => setTimeout(() => {if (document.activeElement!==input && !panel?.contains(document.activeElement)) close();}, 0));
   input.addEventListener("keydown", event => {
-    if(event.isComposing||event.keyCode===229)return;
+    if(event.isComposing||event.keyCode===229||composing())return;
     if (event.key === "Escape") {event.stopPropagation(); close();}
     if (event.key === "Tab") close();
     if (["ArrowDown", "ArrowUp"].includes(event.key)) {event.preventDefault(); if (!panel) draw(); else {active = Math.max(0, Math.min(choices.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))); highlight();}}

@@ -1,4 +1,5 @@
 """Offline APK build. Supply JAVA_HOME, MFM_BUILD_TOOLS and MFM_PLATFORM on other machines."""
+import json
 import os
 from pathlib import Path
 import secrets
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+from xml.etree import ElementTree
 
 SOURCE = Path(__file__).resolve().parent
 ROOT = SOURCE.parent
@@ -60,6 +62,14 @@ def build():
         for path in (SOURCE / "assets").iterdir():
             if path.is_file():
                 shutil.copyfile(path, assets / path.name)
+        # Ship the version inside the signed APK. The paired computer can read
+        # it without installing an SDK or relying on a separate release file.
+        manifest = ElementTree.parse(SOURCE / "AndroidManifest.xml").getroot()
+        android = "{http://schemas.android.com/apk/res/android}"
+        release = dict(package=manifest.attrib["package"],
+                       code=int(manifest.attrib[android + "versionCode"]),
+                       version=manifest.attrib[android + "versionName"])
+        (assets / "release.json").write_text(json.dumps(release), encoding="utf-8")
         run(aapt, "compile", "--dir", SOURCE / "res", "-o", "compiled.zip")
         run(aapt, "link", "-I", platform, "--manifest", SOURCE / "AndroidManifest.xml",
             "-A", assets, "-o", "resources.apk", "compiled.zip")

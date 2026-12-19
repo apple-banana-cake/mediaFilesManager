@@ -19,10 +19,11 @@ MAX_VIDEO_BYTES = 8 * 1024**3
 MAX_METADATA = 2 * 1024**2
 
 
-def _png_options(path, image):
+def _png_options(path, image, *, allow_palette=False):
     # Keep text (including iTXt language fields), gamma and colour primaries as
     # their original chunks. Skip private, high-bit-depth and keyed-alpha PNGs.
-    if image.mode not in {"RGB", "RGBA"}:
+    palette = allow_palette and image.mode == "P"
+    if not palette and image.mode not in {"RGB", "RGBA"}:
         return None
     info = PngImagePlugin.PngInfo()
     metadata_size = 0
@@ -34,8 +35,17 @@ def _png_options(path, image):
                 if length != 13:
                     return None
                 data = stream.read(length)
-                if data[8] != 8 or data[9] not in (2, 6):
+                if palette:
+                    if data[8] not in (1, 2, 4, 8) or data[9] != 3:
+                        return None
+                elif data[8] != 8 or data[9] not in (2, 6):
                     return None
+            elif palette and kind in (b"PLTE", b"tRNS"):
+                # Only the lossless path expands the palette and checks every
+                # RGBA value, including the colour under fully transparent pixels.
+                if not 0 < length <= (768 if kind == b"PLTE" else 256):
+                    return None
+                stream.seek(length, 1)
             elif kind in (b"IDAT", b"IEND", b"iCCP", b"eXIf", b"pHYs"):
                 if kind == b"pHYs" and "dpi" not in image.info:
                     # A unitless pHYs chunk describes pixel aspect, not DPI.

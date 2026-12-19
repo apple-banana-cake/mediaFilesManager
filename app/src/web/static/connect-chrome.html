@@ -7,14 +7,16 @@
   <title>连接桌面媒体管理器</title>
   <link rel="icon" href="/app-icon.svg">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/workspace.css">
   <script defer src="/scrollbars.js"></script>
-  <script defer src="/connect-chrome.js"></script>
+  <script type="module" src="/connect-chrome.js"></script>
 </head>
 <body>
-  <main class="panel">
+  <main class="panel chrome-pairing">
     <h1>连接 Chrome 采集扩展</h1>
-    <p id="status" role="status">正在查找扩展。请在此 Chrome 配置中加载媒体管理器采集扩展。</p>
+    <p id="status" role="status">正在查找扩展。首次使用请展开下方的安装步骤。</p>
     <button class="button" id="retry" type="button">重新连接</button>
+    <details class="extension-guide"></details>
   </main>
 </body>
 </html>

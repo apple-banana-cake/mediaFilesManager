@@ -3,14 +3,31 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>我的手机 · 媒体管理器</title><link rel="stylesheet" href="/phone.css">
 <link rel="stylesheet" href="/scrollbars.css"><script defer src="/scrollbars.js"></script>
-<script defer src="/phone.js"></script></head>
+<script type="module" src="/phone.js"></script></head>
 <body>
-<header><img src="/app-icon.svg" alt=""><b>媒体管理器</b><a href="/guide.html#phoneConnect">使用帮助</a></header>
+<header><img src="/app-icon.svg" alt=""><b>本机</b><button id="checkUpdate" hidden>检查更新</button><a href="/guide.html#phoneConnect">使用帮助</a></header>
 <main>
 <section class="hero">
+  <svg class="cover" viewBox="0 0 138 104" aria-hidden="true">
+    <g transform="rotate(12 80 55)"><rect x="40" y="15" width="82" height="65" rx="10" fill="#88b087"/></g>
+    <g transform="rotate(-8 62 48)">
+      <rect x="15" y="16" width="91" height="69" rx="10" fill="#faffeb"/>
+      <rect x="20" y="21" width="81" height="59" rx="6" fill="#cae8df"/>
+      <circle cx="79" cy="37" r="9" fill="#ffbb68"/>
+      <path d="M20 65 46 38 73 69 89 52 101 63V74Q101 80 95 80H26Q20 80 20 74Z" fill="#519587"/>
+      <path d="M20 63 38 56 64 68 88 60 101 67V74Q101 80 95 80H26Q20 80 20 74Z" fill="#236c5c"/>
+    </g>
+    <circle cx="103" cy="74" r="21" fill="#c4ed76"/><path d="M98 65v18l14-9z" fill="#123d36"/>
+  </svg>
   <div class="eyebrow"><i id="light"></i><span id="status">正在检查连接</span></div>
   <h1>电脑媒体库</h1><p id="addressLine">在电脑的「设置 → Android 手机」开启连接</p>
   <div class="row"><button id="enter" class="primary">连接电脑</button><button id="change">配对设置</button></div>
+</section>
+<section id="update" hidden aria-live="polite">
+  <h2 id="updateTitle"></h2>
+  <p id="version"></p>
+  <div class="row"><button class="solid" id="install">下载并更新</button><button id="later">稍后</button></div>
+  <p id="installState" role="status"></p>
 </section>
 <form id="pair" hidden>
   <h2>连接同一局域网的电脑</h2>
@@ -20,9 +37,15 @@
   <div class="row"><button class="solid" type="submit">验证并连接</button><button id="forget" class="quiet" type="button">解除配对</button></div>
 </form>
 <div role="status" id="feedback"></div>
+<nav class="quick" aria-label="快捷操作">
+  <button id="album" aria-label="系统相册"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m4 18 5-4 3 2 4-5 5 6"/></svg>相册</button>
+  <button id="files" aria-label="本机文件"><svg viewBox="0 0 24 24"><path d="M3 7V5h7l2 3h9v11H3zM3 7v1h9"/></svg>文件</button>
+  <button id="linkJump"><svg viewBox="0 0 24 24"><path d="m9 15 6-6m-5-1 3-3a4.3 4.3 0 0 1 6 6l-3 3m-2 2-3 3a4.3 4.3 0 0 1-6-6l3-3"/></svg>作品链接</button>
+  <button id="offlineJump"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>离线媒体</button>
+</nav>
 <section id="inbox">
   <div class="title"><h2>作品链接</h2><a href="/guide.html#phoneLinks">获取说明</a></div>
-  <p>分享或粘贴作品详情页链接。电脑 Chrome 将打开指定作品，获取原件后放进待导入列表。</p>
+  <p>电脑 Chrome 打开作品后，原件会出现在电脑待导入中。</p>
   <input id="work" type="text" inputmode="url" aria-label="作品链接" placeholder="粘贴 HTTPS 作品链接" autocomplete="off" maxlength="8192">
   <div class="row"><button id="fetchWork" class="solid">获取作品</button><button id="clearWork">清空</button></div>
   <p id="linkResult" role="status"></p>
@@ -32,13 +55,12 @@
   <p id="remoteInfo">连接电脑后可在这里接手草稿。</p>
   <div id="remoteDrafts"></div>
 </section>
-<section>
+<section id="localDrafts">
   <div class="title"><h2>手机待导入</h2><span id="count"></span></div>
-  <p>点名称继续编辑，或传给电脑稍后导入。成功后只清理应用暂存，相册和文件原件会保留。</p>
-  <div class="row pick"><button id="album"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m4 18 5-4 3 2 4-5 5 6"/></svg>系统相册</button><button id="files"><svg viewBox="0 0 24 24"><path d="M3 7V5h7l2 3h9v11H3zM3 7v1h9"/></svg>本机文件</button></div>
+  <p id="localInfo">从上方相册或文件选择，离线也可以暂存。</p>
   <div id="drafts"></div>
 </section>
-<section>
+<section id="offline">
   <div class="title"><h2>离线媒体</h2><span id="space"></span></div>
   <p id="syncState"></p>
   <div class="row"><button id="configure">保存范围</button><button id="sync">更新副本</button><button class="quiet" id="clear">清空副本</button></div>
@@ -47,12 +69,21 @@
     <label><input type="checkbox" id="all"> 全部媒体</label>
     <label><input type="checkbox" id="favorites"> 我的收藏</label>
     <div id="chosen"></div>
-    <div class="row"><select id="kind"><option value="tags">标签</option><option value="groups">分组</option><option value="items">单件</option></select><input type="search" id="keyword" placeholder="搜索名称"></div>
+    <div id="kind" role="group" aria-label="查找范围">
+      <button type="button" data-kind="tags" aria-pressed="true">标签</button>
+      <button type="button" data-kind="groups" aria-pressed="false">分组</button>
+      <button type="button" data-kind="items" aria-pressed="false">单件</button>
+    </div>
+    <input type="search" id="keyword" aria-label="搜索名称" placeholder="搜索名称" enterkeyhint="search" autocomplete="off">
     <div id="matches"></div>
-    <div class="row"><button class="solid">保存并更新</button><button id="cancel" type="button">取消</button></div>
+    <div class="row"><button class="solid" id="saveScope" type="button">保存并更新</button><button id="cancel" type="button">取消</button></div>
   </form>
   <div id="grid"></div><div class="row" id="pager" hidden><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button></div>
 </section>
 </main>
-<dialog id="viewer"><button id="close">关闭</button><div></div><p></p></dialog>
+<dialog id="viewer">
+  <div class="row"><button id="close">关闭</button><span id="position"></span></div>
+  <div id="stage"></div><p></p>
+  <div class="row"><button id="previousItem">上一件</button><button id="nextItem">下一件</button></div>
+</dialog>
 </body></html>

@@ -133,12 +133,56 @@ class StorageWorkflowTests(unittest.TestCase):
         occupied.write_bytes(b"unregistered")
         mid = self.db.insert_media(source.name, paths.to_rel(source), source.name, "image", len(previous))
         self.start(lambda *_:"skipped", supported=False)
+        _, result = self.analysis("estimate", media_encoding="smart", media_quality="balanced")
+        self.assertEqual(result["skipped"], {"conflict": 1})
+        self.assertIn("目标文件名已占用", result["group_message"])
         self.service.post("/api/settings", {"media_encoding":"smart", "encoding_confirmed":True})
         self.until(lambda: self.status()["phase"] == "done")
         self.assertEqual(source.read_bytes(), previous)
         self.assertEqual(occupied.read_bytes(), b"unregistered")
         self.assertIsNone(self.db.get_media(mid)["lossy_sha256"])
         self.assertFalse(self.db.get_media(mid)["lossy_pending"])
+
+    def test_estimate_samples_png_sizes_and_explains_zero_without_writing(self):
+        from PIL import Image
+        from src import lossy_attributes
+        for n, side in enumerate([128] * 8 + [500, 900]):
+            path = paths.MEDIA_DIR / f"sample-{n}.png"
+            Image.new("RGB", (side, side), (n, 0, 0)).save(path, compress_level=0)
+            self.db.insert_media(path.name, paths.to_rel(path), path.name, "image", path.stat().st_size)
+        self.start(lambda *_: "skipped", supported=False)
+        with patch.object(lossy_attributes, "prepare_replacement", return_value=False):
+            _, result = self.analysis("estimate", media_encoding="smart", media_quality="balanced")
+        self.assertEqual((result["eligible"], result["samples"], result["qualified"]), (10, 6, 0))
+        self.assertEqual(result["skipped"], {"attributes": 6})
+        self.assertIn("权限或文件属性无法保留", result["group_message"])
+        self.assertIn("未抽到", result["group_message"])
+        self.assertNotIn("约 0 B", result["group_message"])
+        self.assertFalse(list(paths.DATA_DIR.glob(".mfm-estimate-*")))
+        self.assertFalse(list(paths.MEDIA_DIR.glob("*.webp")))
+
+    def test_palette_estimate_matches_install_and_preserves_metadata_exclusion(self):
+        from PIL import Image, PngImagePlugin
+        pic = Image.new("P", (256, 256))
+        pic.putpalette([240, 1, 2, 5, 100, 30])
+        for i in range(2):
+            path = paths.MEDIA_DIR / f"indexed-{i}.png"
+            info = PngImagePlugin.PngInfo()
+            if i:
+                info.add_text("note", "retain")
+            pic.save(path, pnginfo=info, compress_level=0, bits=8)
+            self.db.insert_media(path.name, paths.to_rel(path), path.name, "image", path.stat().st_size)
+        first = paths.MEDIA_DIR / "indexed-0.png"
+        previous, protected = first.read_bytes(), path.read_bytes()
+        self.start(lambda *_: "skipped", supported=False)
+        _, result = self.analysis("estimate", media_encoding="smart", media_quality="balanced")
+        self.assertEqual(result["qualified"], 1)
+        self.assertEqual(result["skipped"], {"metadata": 1})
+        self.assertEqual(first.read_bytes(), previous)
+        self.service.post("/api/settings", {"media_encoding": "smart", "encoding_confirmed": True})
+        self.until(lambda: self.status()["phase"] == "done" and self.status()["lossy_converted"] == 1)
+        self.assertEqual(result["estimated_bytes"], len(previous) - first.with_suffix(".webp").stat().st_size)
+        self.assertEqual(path.read_bytes(), protected)
 
     def test_smart_pause_inflight_resume_once_and_checkpoint(self):
         from PIL import Image

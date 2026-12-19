@@ -193,7 +193,8 @@ class StorageMaintenance:
         encoding, quality, paused = policy
         key = f"{self.POLICY_VERSION}:{identity.st_dev}:{identity.st_ino}:{volume_mode}"
         if encoding != "original":
-            key += ":lossy1" if encoding == "legacy" else f":{encoding}:{quality}"
+            # Revisit previously skipped PNGs and inherited Windows permissions.
+            key += ":lossy1" if encoding == "legacy" else f":{encoding}2:{quality}"
         active = supported or encoding != "original"
         after = 0
         first_batch = True

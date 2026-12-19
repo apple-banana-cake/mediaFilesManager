@@ -1,0 +1,223 @@
+/* APK-specific touch layout. Desktop windows keep their own narrow layout. */
+html.android { --rail:0px; --gutter:10px; --bar-height:48px; --radius:2px; --media-radius:2px;
+  --dock:calc(58px + env(safe-area-inset-bottom,0px)); --cover-hover-scale:1; }
+.android body {font-family:system-ui,sans-serif}
+.android body:not(.dark) {--bg:#f4f7f5;--ink:#173831;--muted:#5c726c;--line:#dce6e1;--accent:#096851;--accent-soft:#def3e9}
+.android body .button {min-height:36px;padding:4px 7px;gap:4px;font-size:13px}
+.android .select-trigger {padding:5px 7px;min-height:36px;gap:7px;font-size:13px}
+.android :is(.view-switch,.icon-button,.card-type,.group-count,.card-preview,.tag-chip,.category-entry,.rv-density,.rv-filter summary,.rv-chips button,.rv-density button,.source-symbol,.source-status,.tool-tile [data-pin],.work-thumb,.work-preview,.work-fields input,.work-fields .select-trigger,.batch-card) {border-radius:var(--radius)}
+.android .filter-panel {gap:8px;padding:8px;margin-bottom:10px}
+.android .filter-panel label {min-width:0;font-size:12px;gap:4px}
+.android #filters :is(.select-trigger,input) {height:38px;padding:5px 6px;font-size:13px}
+.android .modal {width:min(580px,calc(100vw - 16px));max-width:100%;max-height:calc(100dvh - 16px)}
+.android #modal-form {display:flex;flex-direction:column;max-height:calc(100dvh - 18px)}
+.android .modal-heading,.android .modal-actions {padding:6px 10px;gap:6px;flex:none}
+.android .modal-heading h2 {font-size:17px}
+.android #modal-body {max-height:none;padding:10px;min-height:0;overscroll-behavior:contain}
+.android #modal-body .field {font-size:13px;gap:5px}
+.android #modal-body input:not([type=checkbox],[type=radio]) {padding:6px 7px;font-size:16px}
+.android #modal-error {padding:0 10px;max-height:22dvh;overflow:auto}
+.android .import-choices {gap:7px}
+.android .import-choice {gap:4px;padding:7px}
+.android .import-choice small {font-size:12px}
+.android .workspace {padding-bottom:var(--dock)}
+.android :is(.footer,kbd) {display:none}
+.android .topbar {padding:3px var(--gutter) 3px 4px;gap:4px;min-height:48px}
+.android .topbar .icon-button,.android .detail-header .icon-button {width:42px;height:42px;flex:none}
+.android .topbar #phone-open {color:var(--ink)}
+.android #phone-open svg {width:24px;height:24px}
+.android .page-heading {flex-direction:row;align-items:baseline;gap:8px}
+.android #page-title {font-size:20px;letter-spacing:0}
+.android #result-count {font-size:12px;max-width:28vw;overflow:hidden;text-overflow:ellipsis}
+.android #tools-back {min-height:38px;color:var(--accent)}
+.android #tools-back span {margin-left:8px}
+.android #phone-menu .collection-delete {opacity:1}
+.android #phone-menu #collections .icon-button {width:36px;height:36px}
+.android #phone-menu :is(.phone-history,.phone-menu-head) .button {min-height:42px}
+.android #phone-menu #collections {overflow:visible;flex:none;border-top:0;margin-top:0;padding-top:0}
+.android #phone-menu .sidebar-bottom {flex:none}
+.android #phone-menu .local-card {display:none}
+.android #phone-menu .sidebar {min-height:0}
+.android .topbar:has(.top-actions .button:not([hidden])) .top-actions {flex-wrap:nowrap;justify-content:start}
+.android .top-actions .button {min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;display:block}
+.android #phone-nav {display:grid;grid-template-columns:repeat(5,1fr);position:fixed;inset:auto 0 0;
+  z-index:18;height:var(--dock);padding:4px 6px env(safe-area-inset-bottom,0px);
+  background:var(--surface);border-top:1px solid var(--line);box-shadow:0 -5px 24px #183b3208}
+.android #phone-nav button {display:flex;flex-direction:column;gap:3px;align-items:center;justify-content:center;
+  color:var(--muted);background:none;border:0;font-size:12px;font-weight:550;padding:0}
+.android #phone-nav button svg {width:23px;height:23px;stroke-width:1.8}
+.android #phone-nav [aria-current=page] {color:var(--accent);font-weight:700;box-shadow:0 -3px var(--accent)}
+.android #phone-nav #import svg {color:#fff;width:33px;height:26px;background:#106c55;padding:2px 0;border-radius:2px}
+.android #phone-nav button:active {background:var(--hover)}
+.android body:is([data-page=edit],[data-page=batch-ai],[data-page=tag-review]) #phone-nav,
+.android body:has(#selection-bar:not([hidden])) #phone-nav {display:none}
+.android body:is([data-page=edit],[data-page=batch-ai],[data-page=tag-review]) .workspace {padding-bottom:0}
+.android body>.toast {bottom:calc(var(--dock) + 12px);width:max-content;font-size:14px;border-radius:2px}
+.android body:has(#selection-bar:not([hidden]))>.toast {bottom:165px}
+.android body:not(.browsing):not([data-page=roam]) main {padding-top:12px}
+.android .search-row {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 8px;margin-bottom:0}
+.android .phone-display {display:flex;align-items:center;gap:6px;grid-column:1 / -1}
+.android .search-box {max-width:none;height:44px;border-color:transparent;gap:6px}
+.android .search-box #search {font-size:15px}
+.android .search-row #filters-toggle {height:44px;min-width:44px;justify-content:center;border:0;background:var(--bg);color:var(--accent);font-size:14px}
+.android .search-row #filters-toggle:is([aria-expanded=true],:has(#filter-count:not(:empty))) {background:var(--accent-soft)}
+.android .search-row #filters-toggle>span:first-of-type {display:inline}
+.android .search-row #clear-filters {min-height:40px;color:var(--accent);padding:4px}
+.android .select-all {min-height:40px;font-size:13px;gap:7px}
+.android .select-all input {width:18px;height:18px}
+.android .view-options {gap:6px}
+.android .view-options .select-trigger {font-size:13px;min-height:40px}
+.android .view-switch .icon-button {width:36px;height:32px}
+.android .library-toolbar {margin-bottom:12px}
+.android .type-tabs {gap:18px;width:100%}
+.android .type-tab {min-height:44px;font-size:14px;gap:4px}
+.android .type-tab small {font-size:11px}
+
+/* A tap opens the choices. Only tapping the search field opens the keyboard. */
+.android dialog.select-popup[open] {display:flex;flex-direction:column;inset:auto 0 0;margin:0 auto;max-width:100%;width:min(100%,540px);border:0;border-radius:0;overflow:hidden;padding:3px 8px max(6px,env(safe-area-inset-bottom,0px))}
+.android dialog.select-popup::backdrop {background:#0c282460;backdrop-filter:none}
+.android dialog.select-popup:has(>input) {height:422px}
+.android .toast {pointer-events:none}
+.android .choices-head {display:flex;align-items:center;flex:none;gap:10px;margin-bottom:4px}
+.android .choices-head strong {font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+.android .choices-head button {flex:none;min-width:44px;height:44px;border:0;background:transparent;color:var(--ink);font-size:22px;padding:0}
+.android .choices-head button[aria-label] {order:-1;margin-left:-8px}
+.android .choices-head .choices-apply {color:var(--accent);font-size:15px;font-weight:600;padding-inline:6px}
+.android .select-popup>input {height:40px;font-size:16px;flex:none;background:var(--bg);padding:0 8px}
+.android dialog.select-popup>[role=listbox] {overflow:auto;min-height:0;max-height:320px;overscroll-behavior:contain;overflow-anchor:none}
+.android .select-popup .select-option {font-size:15px;min-height:40px;line-height:22px;padding:9px 7px;touch-action:manipulation;overflow-wrap:anywhere}
+.android .category-popup {overscroll-behavior:contain}
+@media (max-height:220px) {
+  .android dialog.select-popup[open] {padding-block:2px}
+  .android .choices-head,.android .choices-head button,.android .select-popup>input {height:34px;margin-bottom:2px}
+}
+.android #media-grid [data-open],.android .detail-preview img,.android .roam-reader-stage img {user-select:none;-webkit-user-drag:none;touch-action:pan-y pinch-zoom}
+.android #media-grid:not(.list):not(.roam) {gap:14px 10px;grid-auto-rows:auto}
+.android #media-grid:not(.list):not(.roam) .card-preview {aspect-ratio:1.12}
+.android #media-grid .card-favorite {width:36px;height:36px;top:5px;right:5px;opacity:1;background:#11241e55;border-radius:2px}
+.android #media-grid.list .card-favorite {top:50%;transform:translateY(-50%)}
+.android #media-grid .card-name {font-size:14px;margin-bottom:4px}
+.android #media-grid .card-meta {font-size:11px}
+.android #media-grid .card-type {font-size:10px}
+.android #media-grid :is(.card-check,.group-count,.card-missing) {opacity:1}
+.android #media-grid .card-check {width:24px;height:24px;appearance:none;border:2px solid white;
+  background:#123d362b;box-shadow:0 0 0 1px #133d3633;border-radius:2px;display:grid;place-items:center}
+.android #media-grid .card-check:checked {background:#106c55}
+.android #media-grid .card-check:checked::before {content:"";width:10px;height:5px;border:solid white;border-width:0 0 2px 2px;transform:translateY(-1px) rotate(-45deg)}
+.android #selection-bar {max-width:none;width:100%;bottom:0;gap:6px;padding:4px 8px calc(6px + env(safe-area-inset-bottom,0px));border-radius:0;justify-content:flex-start}
+.android #selection-bar #selection-count {width:calc(100% - 44px);font-size:14px;margin:6px 0}
+.android #selection-bar #clear-selection {position:absolute;right:10px;top:3px;width:40px;height:38px}
+.android #selection-bar .button {flex:1 1 21%;padding:3px 2px;min-height:38px;font-size:13px;white-space:nowrap}
+.android .detail-header {padding:6px 10px}
+.android .detail-navigation {gap:3px}
+.android .detail-body {padding:12px}
+.android .detail-body h2 {font-size:19px}
+.android .detail-main-actions {display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));margin:8px 0 14px;gap:6px}
+.android .detail-main-actions .button {padding:4px;font-size:13px;min-height:38px;white-space:normal}
+.android .detail-bottom .button,.android .modal-actions .button {min-height:38px}
+.android .task-row {flex-wrap:wrap}
+.android .task-row .row-main {flex-basis:100%}
+.android .task-row .button,.android .archive-row .button,.android .import-choices button {min-height:42px}
+.android .toolbox,.android .duplicate-tool,.android .workshop {margin-top:0}
+.android .tool-top {gap:8px}
+.android .tool-top input {flex:1;min-width:125px;height:40px;font-size:15px}
+.android .tool-top h2 {font-size:16px}
+.android .tool-categories {flex-wrap:nowrap;overflow-x:auto;gap:14px;margin:8px 0 0}
+.android .tool-categories button {flex:none;font-size:14px;padding:4px 2px;min-height:38px}
+.android .tool-section {margin-top:12px}
+.android .tool-section h3 {font-size:15px;margin:0 0 9px}
+.android .tool-grid {grid-template-columns:repeat(auto-fill,minmax(min(100%,155px),1fr));margin-top:0;gap:10px}
+.android .tool-card {display:flex;flex-direction:column;gap:5px;padding:8px;line-height:1.4}
+.android .tool-card .tool-symbol {width:31px;height:31px;border-radius:2px;margin-bottom:2px}
+.android .tool-card strong {font-size:15px}
+.android .tool-tile [data-pin] {width:44px;height:44px;right:3px;top:5px}
+.android .tool-tile [data-pin] svg {width:19px;height:19px}
+.android .tool-description {font-size:12px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.android .tool-section[data-tone="0"] .tool-tile:only-child {grid-column:1 / -1}
+.android .tool-section[data-tone="0"] .tool-tile:only-child .tool-card {display:grid;grid-template-columns:auto 1fr;gap:3px 10px;padding-right:42px;align-items:center}
+.android .tool-section[data-tone="0"] .tool-tile:only-child .tool-symbol {margin:0}
+.android .tool-history {margin:8px 0 4px;padding:4px 8px}
+.android .tool-task,.android .tool-history header {gap:6px}
+.android .tool-history .button {min-height:40px}
+.android .workshop {font-size:14px}
+.android .workshop .work-files {border:0;padding:8px;margin-top:10px}
+.android .work-files>.work-choices>button:not([data-clear]) {flex:auto}
+.android :is(.workshop,.duplicate-tool,.source-finder) .button {min-height:38px;font-size:14px;padding:4px 7px}
+.android .workshop .work-item .icon-button {width:38px;height:42px;font-size:19px}
+.android .work-fields :is(input,.select-control,.select-trigger) {height:40px;font-size:15px}
+.android .work-choices {gap:6px}
+.android .work-fields label {align-content:end;font-size:13px}
+.android .work-form [type=submit] {width:100%;font-size:16px;margin-bottom:3px}
+.android .work-results {scroll-margin-top:64px}
+.android .work-body input[type=range] {min-height:40px;vertical-align:middle}
+.android .work-picker .work-grid {max-height:42dvh}
+.android .work-picker .work-choices input {flex:1 1 60%}
+.android .work-picker [data-finish] {width:100%;background:var(--accent-soft);border-color:transparent;color:var(--accent)}
+.android .work-trim summary {min-height:40px;line-height:40px}
+.android .work-choices [data-status] {flex:1 1 60%}
+.android .work-heading {grid-template-columns:auto minmax(0,1fr)}
+.android .work-heading .tool-symbol {border-radius:2px}
+.android .work-form .work-choices {margin-top:14px}
+.android .check-picture input {width:20px;height:20px}
+@media(max-height:420px) {
+  .android body:has(input:focus,textarea:focus) #phone-nav {display:none}
+  .android body:has(input:focus,textarea:focus) .workspace {padding-bottom:0}
+}
+@media(max-width:700px) {
+  /* Stack tag and category. Give each editor the entire row on a phone. */
+  .android .taxonomy-columns {padding:0 6px}
+  .android .taxonomy-grid-table,.android .taxonomy-grid-table tbody {display:block}
+  .android .taxonomy-grid-table thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .android .taxonomy-grid-table [data-tag-row] {
+    display:grid;grid-template-columns:26px minmax(0,1fr) auto 84px;align-items:center;
+    border-bottom:1px solid var(--line);padding:4px 0;min-height:44px;row-gap:2px
+  }
+  .android .taxonomy-grid-table td {border:0;padding:0 3px;height:auto}
+  .android .taxonomy-grid-table td:first-child {grid-area:1/1/3/2}
+  .android .taxonomy-grid-table input[type=checkbox] {width:18px;height:18px}
+  .android .taxonomy-grid-table .tag-name-cell {grid-column:2}
+  .android .taxonomy-grid-table .text-button {white-space:normal;overflow-wrap:anywhere;font-size:14px}
+  .android .taxonomy-grid-table .tag-category-cell {grid-column:2;grid-row:2;font-size:12px;color:var(--muted);white-space:normal;overflow-wrap:anywhere}
+  .android .taxonomy-grid-table .number {grid-area:1/3/3/4;color:var(--muted);font-size:11px}
+  .android .taxonomy-grid-table .number::after {content:" 件"}
+  .android .taxonomy-grid-table .table-actions {grid-area:1/4/3/5;padding:0}
+  .android .taxonomy-grid-table .table-actions .button {width:42px;min-height:38px;padding:2px;font-size:13px}
+  .android .taxonomy-grid-table tr:has(.taxonomy-edit-cell) {row-gap:5px;padding:6px 0}
+  .android .taxonomy-grid-table tr:has(.taxonomy-edit-cell) td:first-child {display:none}
+  .android .taxonomy-grid-table .taxonomy-edit-cell {grid-column:1/-1;display:flex;align-items:center;gap:6px}
+  .android .taxonomy-edit-cell::before {content:"标签";flex:none}
+  .android .taxonomy-edit-cell:nth-child(3)::before {content:"分类"}
+  .android .taxonomy-grid-table .taxonomy-edit-cell input {font-size:16px;height:38px}
+  .android .taxonomy-grid-table tr:has(.taxonomy-edit-cell) .number {grid-area:auto/1/auto/3;text-align:left}
+  .android .taxonomy-grid-table .taxonomy-edit-actions {grid-area:auto/3/auto/5}
+  .android .compact-author-row>div {width:auto}
+  .android .compact-author-row .button {padding:3px 5px;min-height:34px}
+}
+@media(max-width:650px) {
+  .android .tool-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .android .tool-tile:not(:only-child) .tool-description {display:none}
+  .android .tool-card {gap:4px}
+  .android .editor-heading {gap:6px;padding:8px 0}
+  .android .editor-heading .button {min-height:40px}
+  .android .editor-content .field {font-size:13px}
+  .android .editor-content input,.android .editor-content textarea {font-size:16px}
+  .android .import-batches .import-batch-list {max-height:22dvh}
+  .android .editor-preview :is(img,video) {max-height:42dvh}
+  .android .work-grid,.android .work-picker .work-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(min-width:370px) and (max-width:650px) {
+  .android .tool-grid {grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  .android .tool-card {padding:7px}
+  .android .tool-card strong {font-size:14px}
+  .android .tool-tile [data-pin] {top:2px;right:0}
+}
+@media(max-width:370px) {
+  .android .view-options .select-trigger {font-size:12px;gap:3px;padding:3px}
+  .android .view-switch .icon-button {width:32px}
+  .android #selection-bar .button {font-size:12px}
+  .android .select-all {font-size:12px;gap:4px}
+  .android #filters-toggle>span:first-of-type {display:none!important}
+  .android .tool-card {padding:7px}
+  .android .work-files>.work-choices>button:not([data-clear]) {padding:4px;font-size:13px}
+  .android .work-files>.work-choices>button svg {display:none}
+}

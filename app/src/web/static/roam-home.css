@@ -3,7 +3,7 @@
 #roam-home button { font-family:inherit; cursor:pointer; }
 #roam-home button:not(.button) {color:inherit;}
 #roam-home button:disabled { cursor:default; opacity:.45; }
-#roam-home :is(button,summary,input,select):focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+#roam-home :is(button,summary,input:not([type=search]),select):focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
 #roam-home :is(.rv-work,.rv-topic,.rv-thumb-card,.rv-walk-frame) { border:0; background:none; padding:0; text-align:start; min-width:0; }
 .rv-navigation {
   position:sticky; top:var(--roam-top,var(--bar-height)); z-index:5;
@@ -36,7 +36,6 @@
 .rv-search button,.rv-filter summary,.rv-shelf header button,.rv-back { padding:6px 10px; border-radius:6px; }
 #roam-home .rv-search button { background:transparent; color:var(--accent); font-size:12px; font-weight:600; border:0; }
 #roam-home .rv-search button:hover { background:var(--accent-soft); }
-.rv-search:focus-within { border-color:var(--accent); background:var(--surface); }
 .rv-resultbar,.rv-card-text small,.rv-topic small,.rv-thumb-card small,.rv-walk-aside>p,.rv-tagline { color:var(--muted); font-size:12px; }
 .rv-picture { display:grid; position:relative; place-items:center; overflow:hidden; background:var(--hover); min-width:0; min-height:0; }
 .rv-picture>svg { width:26px;height:26px;color:var(--muted); }
@@ -82,6 +81,10 @@
 .rv-feature .rv-caption { padding:65px clamp(18px,2.3cqw,32px) 22px; }
 .rv-feature .rv-caption strong { font-size:clamp(20px,2.3cqw,32px); line-height:1.35; margin-bottom:6px; }
 .rv-feature .rv-caption small { font-size:13px; }
+@media (hover:hover) and (prefers-reduced-motion:no-preference) {
+  .rv-spread .rv-caption > * { transition:translate .22s var(--ui-ease); }
+  .rv-spread .rv-thumb-card:hover .rv-caption > * { translate:0 -3px; }
+}
 .rv-spread[data-count="1"] .rv-feature { grid-column:1/-1; }
 .rv-spread[data-count="2"] .rv-card:last-child { grid-area:span 2/span 2; }
 .rv-spread:is([data-count="3"],[data-count="4"]) .rv-card:last-child,

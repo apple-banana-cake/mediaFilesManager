@@ -558,14 +558,23 @@ async function acceptDiscovery(info, select=false, automatic=false) {
   });
 }
 
-// The second address in each pair advertises a custom port when the normal one isn't used.
-const discoveryPorts=[8765,8766,18765,18766];
-async function probePort(origin, follow=true){
+// Each service has a default port and a locator for custom or temporary ports.
+const discoveryPorts = {web: [8765, 18765], desktop: [8766, 18766]};
+const portRequests = new Map();
+async function readPort(origin) {
   const response=await fetch(origin+'/bridge/discover',{method:'POST',credentials:'omit',redirect:'error',
     cache:'no-store',signal:AbortSignal.timeout(1000)});
   if(!response.ok || !response.headers.get('content-type')?.includes('application/json'))return;
-  const info=await response.json();
-  if(info.application!=='media-files-manager' || !['desktop','web'].includes(info.mode))return;
+  return response.json();
+}
+async function probePort(origin, follow=true){
+  if (sessions.get(origin)?.published) return;
+  // A user action or locator may hit the same address as a pending background check.
+  if (!portRequests.has(origin)) {
+    portRequests.set(origin, readPort(origin).finally(() => portRequests.delete(origin)));
+  }
+  const info = await portRequests.get(origin);
+  if(info?.application!=='media-files-manager' || !['desktop','web'].includes(info.mode))return;
   if(follow && Number.isInteger(info.port) && info.port>0 && info.port<=65535)
     return probePort('http://127.0.0.1:'+info.port,false);
   if(info.protocol===2 && info.key)return acceptDiscovery({...info,origin},false,true);
@@ -607,15 +616,13 @@ async function runDiscovery(ready){
     if(result?.phase==='connected'){success=result;ready(result);}
     else if(result?.phase==='error')failure=result;
   }
-  const probes=new Set(discoveryPorts.map(port=>'http://127.0.0.1:'+port));
+  const probes = new Set(Object.values(discoveryPorts).flat().map(port => 'http://127.0.0.1:' + port));
   const jobs=[];
   for(const [origin,cfg] of known){
     probes.add(origin);
     jobs.push(observe(acceptDiscovery({...cfg,application:'media-files-manager',protocol:2},false,true)));
   }
-  for(const origin of probes){
-    if(!sessions.get(origin)?.published)jobs.push(observe(probePort(origin)));
-  }
+  for (const origin of probes) jobs.push(observe(probePort(origin)));
   jobs.push((async()=>{
     const tabs=await tabLookup(chrome.tabs.query({url:'http://127.0.0.1/*'}));
     const origins=new Set();
@@ -647,11 +654,27 @@ async function discoverOpenTabs(force=false){
   return live ? current.ready : discovering;
 }
 
-// A cold browser can start its worker before the loopback network or either service is ready.
-let retryTimer;
+// An already open browser gets no tab event when a local service starts.
+// Between full checks, only contact the missing service's loopback ports.
+let portTimer, retryTimer;
+function probeMissingServices() {
+  const connected = new Set(openTargets().map(target => target.mode));
+  if (connected.size === 2) {
+    clearInterval(portTimer);
+    portTimer = null;
+    return;
+  }
+  if (discovering) return;
+  for (const [mode, ports] of Object.entries(discoveryPorts)) {
+    if (connected.has(mode)) continue;
+    for (const port of ports) probePort('http://127.0.0.1:' + port).catch(() => {});
+  }
+}
+
 function scheduleDiscoveryRetries(){
+  if (!portTimer) portTimer = setInterval(probeMissingServices, 2500);
   if(retryTimer)return;
-  const delays=[350,1000,3000,8000];
+  const delays=[350,1000];
   function schedule(){
     if(!delays.length || openTargets().length===2){retryTimer=null;return;}
     retryTimer=setTimeout(async()=>{

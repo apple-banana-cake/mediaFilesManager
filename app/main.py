@@ -9,13 +9,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 def _existing_service(port):
     import json
-    from urllib.request import urlopen
+    from http.client import HTTPConnection, HTTPException
+    # Do not send a loopback probe through environment proxies or follow redirects.
+    connection = HTTPConnection("127.0.0.1", port, timeout=.7)
     try:
-        with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=.7) as response:
+        connection.request("GET", "/api/health")
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return {}
             info = json.load(response)
         return info if isinstance(info, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, HTTPException):
         return {}
+    finally:
+        connection.close()
 
 
 def main() -> int:

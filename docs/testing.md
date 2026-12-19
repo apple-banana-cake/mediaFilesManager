@@ -2,7 +2,11 @@
 
 ## 命令与选择
 
-Android 接入使用 `python testProject/test_mobile.py`。设置 `MFM_TEST_JAVA=1` 后还会用构建所用的 JDK 和 SDK 运行 APK 的 Java TLS 代码，连接临时回环服务。界面使用 `python testProject/test_web_ui.py -k mobile_pairing -k pc_handoff`，模拟选择器和手机存储响应，设置 `MFM_LAYOUT_GUIDE_DIR` 可重拍手机和交接步骤图。扩展模拟分享、重复和页面切换见 `test_capture_completion.mjs`。真实站点登录、安装、系统分享、Android Keystore、系统相册与文件选择器、实际 Wi-Fi、断网重启、音视频解码仍需设备验收。
+电脑工具运行 `python testProject/test_web.py -k workshop`，覆盖输入边界、后台取消、分页、组图核对、图片与音视频输出和导出。运行 `python testProject/test_web_ui.py -k workshop -k tools_similar` 验证网页提交、跨工具入口、窄屏、任务结果、拖放粘贴和副本导入。音视频需要本机 FFmpeg、ffprobe。仅重拍手册时，将 MFM_LAYOUT_GUIDE_DIR 指向配图目录并单独运行 `-k workshop_media`。手机访问权限运行 `python testProject/test_mobile.py -k separate_authority`。
+
+工具页、找来源和查重入口使用 `python testProject/test_web_ui.py -k tools_similar -k smart_storage_preview -k source_search -k task_failure_details -k cookbook_search`。查重的分页和失效记录使用 `python testProject/test_web.py -k duplicate_tools`，旧版相似比较算法用 `python testProject/test_regressions.py -k similar_groups`，手机访问范围用 `python testProject/test_mobile.py -k separate_authority`。
+
+Android 接入使用 `python testProject/test_mobile.py`，其中 `-k paired_android_update` 覆盖更新鉴权、缺包、替换、错误包和撤销设备，`-k phone_tools` 验证混合输入、跨设备拒绝、像素查重与副本草稿。电脑回环直连用 `python testProject/test_connection.py -k loopback_health`。设置 `MFM_TEST_JAVA=1` 后还会用构建所用的 JDK 和 SDK 运行 APK 的 Java TLS 代码，在拒绝代理查询的环境中连接临时回环服务。界面使用 `python testProject/test_web_ui.py -k phone_tools_and_touch -k phone_choices -k phone_update_on_connect -k mobile_pairing -k mobile_smart_storage -k pc_handoff`，验证全部工具窄屏入口、长按和滑动、比较与裁剪、离线跨页和搜索回车，模拟键盘改变窗口高度、中文组词、点击筛选选项和弹窗内分类建议，模拟版本提示、拒绝安装权限、授权返回、同版与旧版、选择器和手机存储响应，设置 `MFM_LAYOUT_GUIDE_DIR` 可重拍手机和交接步骤图。扩展模拟分享、重复和页面切换见 `test_capture_completion.mjs`。真实站点登录、系统安装与覆盖升级、系统输入法、系统分享、Android Keystore、系统相册与文件选择器、实际 Wi-Fi、断网重启、音视频解码仍需设备验收。
 
 `python testProject/test_review_workflows.py` 使用两个回环客户端复验同时保存、草稿领取、配置合并与导入重试，并检查恢复、导出、照片方向、动图时长和奇数尺寸视频。离屏浏览器测试另用同一浏览器配置的两个页面及两份独立浏览器配置，验证冲突提示、撤销、列表刷新和采集审核。
 
@@ -53,7 +57,7 @@ AI 连接与协议验证运行 `python testProject/test_ai.py`。使用合成密
 
 `python testProject/test_web.py -k reveal_file` 检查文件定位的请求认证、库内路径与缺失处理，也检查组目录直接打开的行为。用 `python testProject/test_web_ui.py -k detail_reveals_current_file` 与 `-k group_info_shows_real_disk_directory` 验证详情入口和未保存备注。重拍单个媒体详情图时设置 `MFM_LAYOUT_GUIDE_DIR`，重拍组详情图时设置 `MFM_REVEAL_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER`。资源管理器图用临时文件打开后核对选中项，并裁取文件列表。
 
-多批导入使用 `python testProject/test_web_ui.py -k batch_modifier_progress` 验证批次选择、成员进度及全部保存和取消。设置 `MFM_IMPORT_GUIDE_DIR` 可用合成导入重拍三张操作图。
+多批导入使用 `python testProject/test_web_ui.py -k batch_modifier_progress -k switching_import_batches` 验证批次选择、按钮和 Esc 退出、长列表滚动、成员进度及全部保存和取消。设置 `MFM_IMPORT_GUIDE_DIR` 可用合成导入重拍三张操作图。
 
 关闭后继续导入使用 `python testProject/test_editor.py -k restart`。覆盖本地与采集草稿、接收中断、损坏清单、双端隔离、正常退出及独立测试进程在第二份文件复制中直接退出。用 `python testProject/test_web_ui.py -k restart_import` 验证「继续导入」、编辑内容和 AI 建议恢复、取消后清理。仅重拍恢复提示时将 `MFM_RESTART_IMPORT_GUIDE_DIR` 设为手册配图目录。
 
@@ -65,7 +69,13 @@ AI 连接与协议验证运行 `python testProject/test_ai.py`。使用合成密
 
 ## 验证边界
 
-`python testProject/test_ai.py` 核对公共前缀、节省用量档位、按编号分组与旧回复还原、缓存额度与重开、并发复用、协议回退及普通和流式回复的 token 字段。`python testProject/test_editor.py -k ai_` 检查有效输入变更与失败重试。`python testProject/test_web_ui.py -k ai_resume_usage_and_refresh` 在两件合成作品上停止、继续、拒绝和强制重算；设置 `MFM_AI_USAGE_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER` 可重拍手册配图。合成响应只验证统计方式，实际缓存命中与费用需查看所选服务的用量。
+`python testProject/test_ai.py -k review_ -k organization` 验证 Responses 末段补齐、五种协议的长度限制、断流和缺少合并目标的处理。`python testProject/test_web_ui.py -k ai_review_final_frame -k ai_review_window` 验证长回复与结果同时到达时的预览位置、完整建议、错误提示及保存。
+
+`python testProject/test_ai.py` 核对公共前缀、自动思考档位、按编号分组与旧回复还原、缓存额度与重开、并发复用、协议回退及普通和流式回复的 token 字段。`python testProject/test_editor.py -k ai_` 检查有效输入变更与失败重试。`python testProject/test_web_ui.py -k ai_resume_usage_and_refresh` 在两件合成作品上停止、继续、拒绝和强制重算；设置 `MFM_AI_USAGE_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER` 可重拍手册配图。合成响应只验证统计方式，实际缓存命中与费用需查看所选服务的用量。
+
+`python testProject/test_editor.py -k ai_rule` 核对模式持久化、恢复默认、冲突保护、高低档与两种格式的实际请求、预览一致性及缓存隔离。`python testProject/test_web_ui.py -k ai_rule_settings -k ai_whole_library_reviews -k ai_settings_and_review_workflow -k ai_resume_usage` 用模拟连接验证设置、新增模式、预览、独立选择、记忆、删除、旧偏好迁移与标签页整理。设置 `MFM_RULE_GUIDE_DIR` 为手册图片目录可重拍 aiRules、aiTagOrganize、aiTagging 和 aiUsage 的相关配图。
+
+`python testProject/test_web_ui.py -k ai_classification_presets -k multi_import_workspace_keeps_drafts_and_selected_ai_scope` 核对分步打标、文字复用、重复打标提示和保存时分类作用范围。设置 `MFM_CLASSIFY_GUIDE_DIR` 为手册图片目录可重拍两张 aiClassification 配图。模型和服务测试覆盖 65 项逐条分类、字符串编号、冲突、证据不足、补查失败和多次请求用量。使用合成回复，未测实际识别准确率。
 
 `python testProject/test_web_ui.py -k ai_library -k ai_tag_manager_organizes -k ai_whole_library_reviews` 用临时模型响应验证独立打标页的多页组、混选、跨页勾选、预览与建议同步、批量审核、保存和放弃，以及标签页仅勾选部分变更、整理结果复用和强制重算。设置 `MFM_GUIDE_BROWSER` 及 `MFM_LIBRARY_AI_GUIDE_DIR`、`MFM_TAG_ORGANIZE_GUIDE_DIR` 可分别重拍对应手册图。
 
@@ -78,7 +88,7 @@ AI 连接与协议验证运行 `python testProject/test_ai.py`。使用合成密
 测试不读取真实库，不代表已验证真实万级库、所有编解码器、当前用户Chrome扩展权限或Pixiv登录资源。Pixiv适配还需在用户加载扩展后进行实际作品验收；扩展JS语法可用node --check检查，结构化元数据转换可用合成网页响应验证。
 演示使用`python app/main.py --demo --console --port 0`，不访问真实媒体库且不创建浮球。受限环境需允许本机套接字。默认临时目录不可写时使用项目专用.test_tmp，不改用真实data。
 
-`test_connection.py`以合成凭据/页面检查自动连接边界，并用Node中的Chrome/WebSocket接口替身验证扩展发现与重连；Windows作业测试仅启动并终止本测试创建的休眠进程。退出测试运行临时演示服务，保持扩展WebSocket连接后请求退出，验证服务确实退出。均不访问真实库。
+`test_connection.py` 以合成凭据和页面检查自动连接边界。其调用的 `test_auto_discovery.mjs` 用模拟时钟让浏览器先空闲 18 秒，再依次开启网页版和使用临时端口的桌面版，验证无刷新连接、保留接收端、连齐后停查和断线重连。Windows 作业测试仅启动并终止本测试创建的休眠进程。退出测试运行临时演示服务，保持扩展 WebSocket 连接后请求退出，验证服务确实退出。均不访问真实库。
 
 用 `python testProject/test_web_ui.py -k capture_shortcut` 验证作品页按键与设置录制、输入和保存，设置 `MFM_LAYOUT_GUIDE_DIR` 可生成浮球与快捷键手册图。
 

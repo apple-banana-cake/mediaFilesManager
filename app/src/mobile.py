@@ -13,21 +13,22 @@ import subprocess
 import tempfile
 import threading
 import time
+import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import importer
-from .web import import_drafts
+from . import importer, paths
+from .web import import_drafts, tool_jobs
 from .web.server import Handler, MAX_UPLOAD, page_id, safe_path
 
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 READ = set("""
 bootstrap media roam/items roam roam/themes detail members groups authors author-profile
-author-feed cover-candidates archives tasks
+author-feed cover-candidates archives tasks similar tools/picker tools/page storage/pixels
 """.split())
 WRITE = set("""
-editor/save selection task/cancel similar export convert tags/apply-review tags/move
+editor/save selection task/cancel similar storage/pixels export convert tags/apply-review tags/move
 group/add annotations undo redo alias rename cover group group/rename group/member remove
 restore collection settings manage ai/profiles ai/models ai/tag ai/organize-tags
 ai/organize-tags/stream ai/review-release upload/start upload/discard
@@ -39,6 +40,35 @@ PREFS = {"theme", "similar_threshold", "roam_home", "roam_enabled", "roam_trigge
 
 def private(ip):
     return any(ipaddress.ip_address(ip) in net for net in PRIVATE)
+
+
+def android_update():
+    """Only advertise the packaged APK, never source files or a client-supplied path."""
+    target = paths.BASE_DIR.resolve() / "dist" / "MediaFilesManager.apk"
+    if target.resolve() != target or not target.is_file():
+        return None, {}
+    try:
+        with target.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not 0 < size <= 128 * 1024 * 1024:
+                raise ValueError
+            with zipfile.ZipFile(stream) as apk:
+                entry = apk.getinfo("assets/release.json")
+                if entry.file_size > 1024 or not apk.getinfo("AndroidManifest.xml").file_size:
+                    raise ValueError
+                info = json.loads(apk.read(entry))
+            if (not isinstance(info, dict) or info.get("package") != "cn.mfm.library"
+                    or type(info.get("code")) is not int or not 0 < info["code"] <= 2100000000
+                    or not isinstance(info.get("version"), str)
+                    or not re.fullmatch(r"[0-9][.0-9a-zA-Z_+-]{0,63}", info["version"])):
+                raise ValueError
+            stream.seek(0)
+            digest = hashlib.sha256()
+            for part in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(part)
+        return target, dict(code=info["code"], version=info["version"], size=size, sha256=digest.hexdigest())
+    except (OSError, RuntimeError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+        raise ValueError("电脑上的手机安装包损坏或版本太旧，请更换新版 APK。") from exc
 
 
 def addresses():
@@ -298,6 +328,13 @@ class PhoneHandler(Handler):
         if not write:
             if route == "/phone/ready":
                 return self.json(dict(ready=True, library=access.pin))
+            if route in ("/phone/update", "/phone/update.apk"):
+                target, release = android_update()
+                if route == "/phone/update":
+                    return self.json(release)
+                if target is None or query.get("sha256") != [release["sha256"]]:
+                    raise FileNotFoundError
+                return self.file(target, target.name)
             if route == "/api/phone/drafts":
                 with svc.lock:
                     now = time.monotonic()
@@ -332,6 +369,10 @@ class PhoneHandler(Handler):
                     return self._send_content(*avatar)
                 return self.file(path)
             if route.startswith("/api/") and route[5:] in READ:
+                if route in ("/api/tools/page", "/api/storage/pixels"):
+                    self.owned_result(device, query.get("id", [""])[0])
+                    if route == "/api/storage/pixels" and query.get("review") != ["1"]:
+                        raise PermissionError
                 data = svc.get(route, query)
                 if route == "/api/bootstrap":
                     data["token"] = "android"
@@ -342,18 +383,25 @@ class PhoneHandler(Handler):
                             task["read_only"] = True
                             task.pop("download", None)
                             if isinstance(task.get("result"), dict):
-                                task["result"] = {k: v for k, v in task["result"].items() if k != "download"}
+                                if task.get("tool"):
+                                    task.pop("result", None)
+                                else:
+                                    task["result"] = {k: v for k, v in task["result"].items() if k != "download"}
                         task.pop("retryable", None)
                 return self.json(data)
             if re.fullmatch(r"/(?:(?:media|thumb|preview|author-avatar)/[0-9]+|site-icon/[^/]+)", route):
                 return self.serve_media(route, query)
             if re.fullmatch(r"/download/[a-f0-9]{32}/[^/\\]+", route):
                 tid = route.split("/")[2]
-                task = svc.tasks.get(tid, {})
-                if (task.get("phone_owner") == device and
-                        unquote(task.get("result", {}).get("download", "")) == route):
+                result = self.owned_result(device, tid)
+                urls = [result.get("download"), result.get("sample"), result.get("preview"), *result.get("views", [])]
+                if any(url and unquote(url) == route for url in urls):
                     return self.serve_media(route, query)
             raise PermissionError
+        if route == "/api/tools/run":
+            if self.headers.get_content_type() != "application/octet-stream":
+                raise ValueError("请使用媒体工具提交文件。")
+            return self.json(tool_jobs.receive(svc, self.rfile, length, self.media_path, phone_owner=device))
         if route == "/api/upload/file":
             uid, name = query["id"][0], query["name"][0]
             self.require_upload(uid, device)
@@ -391,6 +439,10 @@ class PhoneHandler(Handler):
             return self.json(dict(items=rows, revision=svc.db.change_versions()[1]))
         if route == "/api/logs/event":
             return self.json({})
+        if route == "/api/source-clip":
+            return self.source_clip(body)
+        if route == "/api/phone/tool-copy":
+            return self.json(self.tool_copy(device, owner, body.get("id")))
         if route == "/api/phone/link":
             return self.json(svc.request_phone_link(device, body.get("url")))
         if route == "/api/phone/renew":
@@ -453,6 +505,37 @@ class PhoneHandler(Handler):
             with svc.lock:
                 svc.tasks[result["task_id"]]["phone_owner"] = device
         return self.json(result)
+
+    def owned_result(self, device, tid):
+        svc = self.server.service
+        with svc.lock:
+            task = svc.tasks.get(tid, {})
+            if task.get("phone_owner") != device or task.get("status") != "completed":
+                raise PermissionError
+            return task["result"]
+
+    def tool_copy(self, device, owner, tid):
+        """Open a regular PC draft from this device's output, without a Wi-Fi round trip."""
+        svc = self.server.service
+        result = self.owned_result(device, tid)
+        url = unquote(result.get("download", ""))
+        if not result.get("tool") or not url.startswith(f"/download/{tid}/"):
+            raise ValueError("此结果不支持导入副本。")
+        target = safe_path(svc.root / tid, url.split("/", 3)[3])
+        if importer.media_type_for(target) == "other" or target.stat().st_size > 96 * tool_jobs.MIB:
+            raise ValueError("仅支持导入 96 MiB 以内的单个媒体文件。")
+        page_id.set(owner)
+        uid = svc.post("/api/upload/start", {})["upload_id"]
+        try:
+            with target.open("rb") as stream:
+                svc.upload_file(uid, target.name, stream, target.stat().st_size)
+            with svc.lock:
+                svc.post("/api/upload/preview", {"upload_id": uid, "queue": True})
+                svc.uploads[uid]["manual_claim"] = True
+            return {"upload_id": "pc-" + uid}
+        except Exception:
+            svc.release_upload(uid)
+            raise
 
     def transfer(self, route, device, body):
         """Seal a phone batch without submitting an import or writing library records."""

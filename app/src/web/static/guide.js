@@ -44,6 +44,7 @@
     ['merge', '合并标签'], ['similar', '图片查重'], ['recovery', '恢复误删']
   ];
   const icons = {
+    workshop: 'M3 7h18v13H3zM8 7V4h8v3M3 12h18M8 11v3m8-3v3',
     importing: 'M12 3v12m-5-5 5 5 5-5M4 14v5q0 2 2 2h12q2 0 2-2v-5',
     webCapture: 'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm-2 5h20M6 6.5h.1m3 0h.1M9 14l3 3 4-5',
     ai: 'M10 5q1 8 8 9-7 1-8 8-1-7-8-8 7-1 8-9Zm8-3v7m-3.5-3.5h7',
@@ -307,13 +308,20 @@
   }
 
   const relatedTopics = {
-    localImport:['folderMarks','saveMode','importBatches'], extension:['extensionWork','floating','captureShortcut'],
+    tools:['worklookup','workcompare','workstatistics','sourceSearch','pixelDuplicates','similar'],
+    sourceSearch:['sourceSound','mediaContentSearch','tools'],
+    pixelDuplicates:['similar','recovery','tools'],
+    sourceSound:['sourceSearch','preview','readerRotation'],
+    localImport:['folderMarks','saveMode','importBatches'], extension:['extensionFolder','extensionWork','floating','captureShortcut'],
+    extensionFolder:['extension','extensionWork','floating'],
     extensionWork:['extension','captureQueue','importMembers'], capture:['extension','extensionWork','captureQueue'],
     aiConnections:['aiTagging','libraryAI','aiUsage'], libraryAI:['aiConnections','aiUsage','aiTaxonomy'],
-    aiUsage:['aiConnections','libraryAI','aiTagOrganize'], aiTagging:['aiUsage','aiTaxonomy','libraryAI'],
+    aiUsage:['aiClassification','libraryAI','aiTagOrganize'], aiTagging:['aiClassification','aiTaxonomy','libraryAI'],
+    aiRules:['aiConnections','aiClassification','aiTagOrganize'],
+    aiClassification:['aiRules','aiUsage','tagClassification','aiTaxonomy'],
     aiTagOrganize:['tagClassification','merge','aiUsage'], merge:['aliases','aiTagOrganize','categoryMove'],
     backupConfig:['exportMedia','restoreConfig','exportJSON'], recovery:['pathScan','restoreConfig','backupConfig'],
-    similar:['threshold','recovery','backupConfig'], groupCreate:['saveMode','groupMembers','vertical']
+    similar:['threshold','pixelDuplicates','recovery'], groupCreate:['saveMode','groupMembers','vertical']
   };
 
   function showRecipe(chapter, recipe) {

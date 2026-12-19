@@ -1,7 +1,18 @@
 """Read provider SSE/NDJSON replies for the live tag review window."""
 import json
+from http.client import IncompleteRead
 from io import StringIO
 from .ai_cache import token_usage
+
+
+OUTPUT_LIMIT = "模型已达到输出长度上限，未应用改动。请缩小整理范围、降低思考强度或选择输出容量更大的模型。"
+INCOMPLETE_REPLY = "模型服务报告回复不完整，未生成可保存的建议。请重试或更换模型。"
+INCOMPLETE_STREAM = "模型回复不完整，未收到正常结束信号。请检查连接或服务后重试。"
+
+
+def response_text(data):
+    return "".join(part["text"] for item in data.get("output", []) for part in item.get("content") or []
+                   if part.get("type") == "output_text")
 
 
 def final_activity(fmt, data, emit):
@@ -32,13 +43,24 @@ def final_activity(fmt, data, emit):
 
 
 def packets(response, ndjson, limit):
+    try:
+        yield from _packets(response, ndjson, limit)
+    except (IncompleteRead, ConnectionError) as exc:
+        raise ValueError(INCOMPLETE_STREAM) from exc
+    except TimeoutError as exc:
+        raise ValueError("等待模型回复超时，收到的内容不完整。请缩小整理范围或稍后重试。") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("模型返回的流式数据不完整或格式有误。请检查连接和 API 格式后重试。") from exc
+
+
+def _packets(response, ndjson, limit):
     size = 0
     lines = []
     while True:
         raw = response.readline(limit - size + 1)
         size += len(raw)
         if size > limit:
-            raise ValueError("API 流式回复过大")
+            raise ValueError("API 流式回复过大，已超过本机接收上限。请缩小整理范围。")
         line = raw.decode("utf-8").rstrip("\r\n")
         if ndjson and line:
             yield json.loads(line)
@@ -56,7 +78,7 @@ def packets(response, ndjson, limit):
 
 def read_reply(response, fmt, emit, limit, counts=None):
     answer = StringIO()
-    complete = truncated = False
+    complete = truncated = incomplete = False
     last_phase = None
     usage = {}
 
@@ -101,12 +123,15 @@ def read_reply(response, fmt, emit, limit, counts=None):
                     show("tool",item.get("name") or item["type"])
             elif kind in ("response.completed","response.incomplete"):
                 complete = True
-                truncated = kind=="response.incomplete"
-                if not answer.tell():
-                    for item in event.get("response",{}).get("output",[]):
-                        for part in item.get("content",[]):
-                            if part.get("type")=="output_text":
-                                show("output",part.get("text"))
+                final = event.get("response") or {}
+                truncated |= (final.get("incomplete_details") or {}).get("reason")=="max_output_tokens"
+                incomplete |= kind=="response.incomplete" or final.get("status")=="incomplete"
+                # Some gateways send only a prefix as deltas, then the whole answer at completion.
+                if final.get("output"):
+                    text = response_text(final)
+                    offset = answer.tell()
+                    if len(text) > offset and text.startswith(answer.getvalue()):
+                        show("output", text[offset:])
         elif fmt == "anthropic":
             block = event.get("content_block",{}) if kind=="content_block_start" else event.get("delta",{})
             if block.get("type") in ("text","text_delta"):
@@ -116,7 +141,7 @@ def read_reply(response, fmt, emit, limit, counts=None):
             elif block.get("type") in ("tool_use","server_tool_use"):
                 show("tool",block.get("name"))
             if kind=="message_delta":
-                truncated = block.get("stop_reason")=="max_tokens"
+                truncated |= block.get("stop_reason")=="max_tokens"
             complete |= kind=="message_stop"
         elif fmt == "gemini":
             for candidate in event.get("candidates",[])[:1]:
@@ -125,7 +150,7 @@ def read_reply(response, fmt, emit, limit, counts=None):
                     show("tool",part.get("functionCall",{}).get("name"))
                 if candidate.get("finishReason"):
                     complete = True
-                    truncated = candidate["finishReason"]=="MAX_TOKENS"
+                    truncated |= candidate["finishReason"]=="MAX_TOKENS"
         else:
             if fmt == "chat":
                 choices = event.get("choices",[])
@@ -144,8 +169,12 @@ def read_reply(response, fmt, emit, limit, counts=None):
             show("output",message.get("content"))
             for tool in message.get("tool_calls",[]):
                 show("tool",tool.get("function",{}).get("name"))
-    if not complete or truncated:
-        raise ValueError("模型输出未完整结束，未生成可保存的建议。请检查连接或模型输出长度。")
+    if truncated:
+        raise ValueError(OUTPUT_LIMIT)
+    if incomplete:
+        raise ValueError(INCOMPLETE_REPLY)
+    if not complete:
+        raise ValueError(INCOMPLETE_STREAM)
     if counts is not None:
         counts.update(token_usage(fmt, usage))
     return answer.getvalue()

@@ -26,6 +26,13 @@ class ConnectionTests(unittest.TestCase):
     setUp=Helpers.setUp;tearDown=Helpers.tearDown
     request=Helpers.request;post=Helpers.post
 
+    def test_loopback_health_ignores_system_proxy(self):
+        from main import _existing_service
+        proxy = 'http://127.0.0.1:1'
+        with unittest.mock.patch.dict(os.environ, http_proxy=proxy, HTTP_PROXY=proxy, no_proxy='', NO_PROXY=''):
+            self.assertEqual(_existing_service(self.server.server_port)['application'], 'media-files-manager')
+            self.assertEqual(os.environ['http_proxy'], proxy)
+
     def test_automatic_discovery_requires_project_extension_and_locator_only_returns_port(self):
         from src.web.server import CAPTURE_EXTENSION_ORIGIN
         manifest = json.loads((ROOT/'app/extension/manifest.json').read_text(encoding='utf-8'))

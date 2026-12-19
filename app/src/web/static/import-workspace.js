@@ -58,11 +58,11 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
       '<div class="editor-tools import-batch-ai"><div class="help-label"><strong>批次打标</strong>'+
       helpTip('批次打标','importBatches',esc,'使用当前成员列选定的模型和打标方式。')+'</div>'+
       (run?'<strong class="batch-current" role="status"></strong><button type="button" class="button" data-import-stop>停止后续打标</button>':
-        '<button type="button" class="button" data-import-all data-tag-write>全部打标</button>'+
-        '<button type="button" class="button" data-import-choose aria-expanded="'+choosing+'">打标选中批次</button>')+
-      (choosing&&!run?'<small>单击选一批，Ctrl 增减，Shift 连选。</small>'+
+        (choosing?'':'<button type="button" class="button" data-import-all data-tag-write>全部打标</button>')+
+        '<button type="button" class="button" data-import-choose aria-expanded="'+choosing+'">'+(choosing?'退出选择':'打标选中批次')+'</button>')+
+      (choosing&&!run?'<small>单击选一批，Ctrl 增减，Shift 连选。</small><div class="import-batch-options">'+
         entries.map(d=>'<button type="button" class="button" data-import-check="'+esc(d.id)+'" aria-pressed="'+d.selected+'">'+batchCaption(d)+'</button>').join('')+
-        '<button type="button" class="button primary" data-import-run data-tag-write data-disabled-reason="请先选择要打标的批次。" '+(entries.some(d=>d.selected)?'':'disabled')+'>开始打标</button>':'')+'</div>';
+        '</div><button type="button" class="button primary" data-import-run data-tag-write data-disabled-reason="请先选择要打标的批次。" '+(entries.some(d=>d.selected)?'':'disabled')+'>开始打标</button>':'')+'</div>';
     const list=sidebar.querySelector('.import-batch-list');
     list.innerHTML=entries.map(d=>
       '<button type="button" class="editor-item '+(current===d?'active':'')+'" aria-pressed="'+(current===d)+'" data-batch-id="'+esc(d.id)+'"><span class="member-copy"><strong>第 '+d.number+' 次导入</strong><span class="member-name">'+esc(batchName(d))+'</span><small class="batch-progress" aria-busy="'+!!d.running+'">'+esc(progressText(d))+'</small></span></button>').join('');
@@ -267,6 +267,12 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
     if(e.target.matches('.editor-items,.import-batch-list'))batchScrollTop=e.target.scrollTop;
   },true);
   sidebar.addEventListener('input',e=>e.stopPropagation());
+  sidebar.addEventListener('keydown',e=>{
+    if(e.key!=='Escape'||!choosing||!e.target.closest('.import-batch-ai')||e.target.closest('.help-tip'))return;
+    e.preventDefault();
+    e.stopPropagation();
+    sidebar.querySelector('[data-import-choose]').click();
+  });
   sidebar.addEventListener('click',async e=>{
     if(e.target.closest('.help-tip'))return;
     e.stopPropagation();
@@ -284,7 +290,12 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
           const start=Math.max(0,entries.indexOf(anchor)),end=entries.indexOf(target);
           for(const d of entries.slice(Math.min(start,end),Math.max(start,end)+1))d.selected=true;
         }else{target.selected=additive?!target.selected:true;anchor=target;}
-        sidebarContent();sidebar.querySelector('[data-import-check="'+target.id+'"]').focus();return;
+        for(const option of sidebar.querySelectorAll('[data-import-check]')){
+          option.setAttribute('aria-pressed',String(drafts.get(option.dataset.importCheck).selected));
+        }
+        sidebar.querySelector('[data-import-run]').disabled=!entries.some(d=>d.selected);
+        button.focus();
+        return;
       }
       const draft=drafts.get(button.dataset.batchId);
       if(draft && draft!==current){

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {mock} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const web='http://127.0.0.1:8765', desktop='http://127.0.0.1:8766';
@@ -68,3 +69,81 @@ assert.equal(sockets.filter(port=>port==='8765').length,1);
 assert.equal(sockets.filter(port=>port==='8766').length,1);
 resumeTab([{result:null}]);
 console.log('Web ready in '+elapsed.toFixed(1)+' ms with the desktop handshake and tab lookup held open.');
+
+// Start the browser well before either service. No tab events, UI messages or alarms.
+globalThis.setTimeout = realTimeout;
+globalThis.setInterval = realInterval;
+mock.timers.enable({apis:['setTimeout','setInterval','Date']});
+async function advance(ms) {
+  for (let step = 0; step < ms; step += 50) {
+    mock.timers.tick(50);
+    await new Promise(setImmediate);
+  }
+}
+try {
+  for (const key of Object.keys(stored)) delete stored[key];
+  const ports = new Map();
+  const requests = [];
+  const opened = [];
+  let tabQueries = 0;
+  chrome.tabs.query = async options => {
+    if (options.url) tabQueries++;
+    return [];
+  };
+  globalThis.WebSocket = class {
+    static OPEN = 1;
+    readyState = 0;
+    constructor(url) {
+      this.origin = new URL(url.replace('ws:', 'http:')).origin;
+      queueMicrotask(() => {
+        if (!ports.has(this.origin)) return this.onerror();
+        opened.push(this);
+        this.readyState = 1;
+        this.onopen();
+      });
+    }
+    send() {}
+    close() { this.readyState = 3; this.onclose(); }
+  };
+  globalThis.fetch = async url => {
+    if (!url.endsWith('/bridge/discover')) return Response.json({});
+    const origin = new URL(url).origin;
+    requests.push(origin);
+    if (!ports.has(origin)) throw Error('Service offline');
+    return Response.json({application:'media-files-manager', ...ports.get(origin)});
+  };
+  await import('../app/extension/background.js?idle');
+  await advance(18000);
+  const initialQueries = tabQueries;
+  ports.set(web, {mode:'web', protocol:2, key:'web-fixture-'.repeat(4)});
+  await advance(3200);
+  assert.equal(stored.origin, web, 'Late web startup should connect without refreshing a tab');
+  requests.length = 0;
+  const custom = 'http://127.0.0.1:49512';
+  ports.set('http://127.0.0.1:18766', {mode:'desktop', port:49512});
+  ports.set(custom, {mode:'desktop', protocol:2, key:peer.key});
+  await advance(3200);
+  assert.equal(stored.peer_desktop?.origin, custom, 'A late custom port must follow the locator');
+  assert.equal(stored.origin, web, 'Discovery must preserve the active destination');
+  assert.ok(!requests.includes(web) && !requests.includes('http://127.0.0.1:18765'));
+  assert.equal(tabQueries, initialQueries, 'Idle probes must not inspect browser tabs');
+  requests.length = 0;
+  await advance(10000);
+  assert.deepEqual(requests, [], 'Stop probing when both ends are connected');
+  assert.deepEqual(opened.map(socket => socket.origin), [web, custom]);
+  // A restart can outlast the short retry burst and choose a different port.
+  ports.delete(custom);
+  ports.delete('http://127.0.0.1:18766');
+  opened[1].close();
+  await advance(16000);
+  assert.equal(opened.length, 2);
+  const restarted = 'http://127.0.0.1:49513';
+  ports.set('http://127.0.0.1:18766', {mode:'desktop', port:49513});
+  ports.set(restarted, {mode:'desktop', protocol:2, key:peer.key});
+  await advance(3200);
+  assert.deepEqual(opened.map(socket => socket.origin), [web, custom, restarted]);
+  assert.equal(stored.peer_desktop?.origin, restarted);
+  assert.equal(stored.origin, web);
+} finally {
+  mock.timers.reset();
+}

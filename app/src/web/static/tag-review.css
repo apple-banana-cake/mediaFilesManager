@@ -39,6 +39,7 @@ body[data-page="tag-review"] .page-heading { display:none; }
 #org-events li::before { content:""; position:absolute; left:-19px; top:.6em; width:6px; height:6px; background:var(--accent); border-radius:50%; }
 #org-activity h3,#org-rows h3 { margin:20px 0 8px; font-size:14px; }
 #org-activity pre { white-space:pre-wrap; overflow-wrap:anywhere; font:13px/1.6 ui-monospace,Consolas,monospace; padding:12px; border:1px solid var(--line); border-radius:5px; background:var(--surface); margin:0; }
+#org-output-status:not(:empty) { margin-top:10px; color:var(--muted); font-size:13px; line-height:1.6; }
 #org-note,.org-row p,.org-row small { color:var(--muted); line-height:1.55; font-size:13px; }
 #org-rows h3 { padding-bottom:8px; border-bottom:2px solid var(--line); }
 #org-rows h3 span { color:var(--muted); font-size:12px; margin-left:5px; font-weight:normal; }
