@@ -477,6 +477,7 @@ class WebUI(unittest.TestCase):
             self.layout_guide_shot('phoneUpdate-1')
             self.pointer_click('#install')
             self.wait_js("document.querySelector('#installState').textContent.includes('系统设置')")
+            self.layout_guide_shot('phoneUpdate-2')
             self.js("window.phoneInstallAccess(false)")
             self.wait_js("document.querySelector('#installState').textContent.includes('已取消')")
             self.assertEqual(installs,[dict(sha256='a'*64)])
