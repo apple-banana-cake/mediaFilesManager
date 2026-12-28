@@ -53,6 +53,18 @@ def lookup(job):
     report(job, candidates, lambda n: f"检查 {checked} 张，找到 {n} 张候选。{skipped} 张无法比较画面。")
 
 
+def color_shares(samples, rgb, tolerance):
+    try:
+        import numpy as np
+    except ImportError:
+        return [sum((r-rgb[0])**2 + (g-rgb[1])**2 + (b-rgb[2])**2 <= tolerance**2
+                    for r, g, b in zip(*[iter(raw)]*3)) / 576 * 100 for raw in samples]
+    pixels = np.frombuffer(b"".join(samples), dtype=np.uint8).reshape((-1, 576, 3))
+    delta = pixels - np.asarray(rgb, dtype=np.int32)
+    counts = ((delta[:, :, 0]**2 + delta[:, :, 1]**2 + delta[:, :, 2]**2) <= tolerance**2).sum(axis=1)
+    return [n / 576 * 100 for n in counts.tolist()]
+
+
 def colors(job):
     color = job.options.get("color", "#579dc9")
     if not isinstance(color, str) or not re.fullmatch("#[0-9a-fA-F]{6}", color):
@@ -61,29 +73,17 @@ def colors(job):
     tolerance = job.number("tolerance", 65, 10, 160)
     area = job.number("area", 10, 1, 100)
     matches, skipped, checked = [], 0, 0
-    root = paths.THUMBS_DIR.resolve()
-    for row in job.db.tool_scan("colors"):
-        job.check()
-        checked += 1
-        if checked % 50 == 0:
+    from .thumb_index import Scan
+    with Scan(job.db, job.check) as scan:
+        for rows, samples in scan.batches(job.db.tool_scan("colors"), "pixels"):
+            checked += len(rows)
             job.progress(0, 1, f"已检查 {checked} 张缩略图")
-        path = importer.thumbnail_path(row["id"]).resolve()
-        if not path.is_relative_to(root):
-            skipped += 1
-            continue
-        try:
-            with Image.open(path, formats=("JPEG",)) as image:
-                if max(image.size) > 1024:
-                    raise ValueError()
-                pixels = image.resize((24, 24)).convert("RGB")
-                samples = pixels.get_flattened_data() if hasattr(pixels, "get_flattened_data") else pixels.getdata()
-                share = sum((r-rgb[0])**2 + (g-rgb[1])**2 + (b-rgb[2])**2 <= tolerance**2
-                            for r, g, b in samples) / 576 * 100
-        except (ValueError, OSError, Image.DecompressionBombError):
-            skipped += 1
-            continue
-        if share >= area:
-            matches.append((share, row["id"]))
+            valid = [(row["id"], sample) for row, sample in zip(rows, samples) if sample is not None]
+            skipped += len(rows) - len(valid)
+            if valid:
+                ids, pixels = zip(*valid)
+                matches.extend((share, mid) for mid, share in zip(ids, color_shares(pixels, rgb, tolerance))
+                               if share >= area)
     report(job, ((mid, f"近似颜色占 {share:.1f}%") for share, mid in sorted(matches, reverse=True)),
            lambda n: f"{color} · 找到 {n} 张，跳过 {skipped} 张无可用缩略图的图片。")
 
@@ -162,7 +162,10 @@ def gaps(job):
 
 
 def run(job):
-    if job.tool == "statistics":
+    if job.tool == "visual":
+        from .visual import search
+        search(job, report)
+    elif job.tool == "statistics":
         job.result.update(stats=job.db.tool_statistics(), message="按文件统计，含组内成员和已失效记录，大小取登记值。")
     else:
         {"lookup": lookup, "colors": colors, "audit": audit, "gaps": gaps}[job.tool](job)

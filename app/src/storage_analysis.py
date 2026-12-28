@@ -189,10 +189,38 @@ def comparison_page(db, result, index):
         groups = ([row["id"] for row in group] for group in result["groups"])
 
     available = db.available_image_ids()
+    blocked = defaultdict(set)
+    for left, right in db.different_images():
+        blocked[left].add(right)
+        blocked[right].add(left)
+
+    def candidates():
+        for group in groups:
+            live = [mid for mid in group if mid in available]
+            # Split conflicting components without ever displaying a dismissed pair together.
+            pool = set(live)
+            if not any(blocked.get(mid) and not blocked[mid].isdisjoint(pool) for mid in live):
+                yield live
+                continue
+            parts = []
+            for mid in live:
+                for part, forbidden in parts:
+                    if mid not in forbidden:
+                        part.append(mid)
+                        forbidden.update(blocked.get(mid, ()))
+                        break
+                else:
+                    parts.append(([mid], set(blocked.get(mid, ()))))
+            for part, _ in parts:
+                if len(part) == 1:
+                    other = next((m for m in live if m!=part[0] and m not in blocked[part[0]]), None)
+                    if other is not None:
+                        part.append(other)
+                yield part
+
     pages, page = [], []
     count = total = used = 0
-    for group in groups:
-        live = [mid for mid in group if mid in available]
+    for live in candidates():
         if len(live) < 2:
             continue
         count += 1

@@ -45,7 +45,7 @@ export function installPhoneUI({icon, select, state, navigate, home, toast}) {
   get('phone-home').onclick=()=>home().catch(e=>toast(e.message,true));
   get('batch-edit').insertAdjacentHTML('beforebegin','<button id="phone-compare" class="button" hidden>对比两图</button>');
   get('phone-compare').onclick=()=>navigate('compare',{pictures:[...state.selected]});
-  get('search').placeholder='搜索作品、备注或来源';
+  get('search').placeholder='搜作品、标签、发布者等';
   get('select-all').parentElement.lastChild.textContent='全选本页';
   const display=document.createElement('div');
   display.className='phone-display';

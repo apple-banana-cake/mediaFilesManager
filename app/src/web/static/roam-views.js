@@ -1,16 +1,18 @@
+import {matchLabels} from '/media-meta.js';
 import {pagination} from '/controls.js';
 import {animationAttributes, playbackKind} from '/playback.js';
 
 export const modes = {
   home: ['总览', '浏览已保存的媒体。'],
+  discover: ['发现', '在当前范围内挑选一批作品，按喜好调整熟悉与新鲜内容的比例。'],
   gallery: ['沉浸画廊', '按原比例连续看图。'],
-  time: ['时间漫游', '按保存月份和日期回看。'],
+  time: ['时间漫游', '按接收月份和日期回看。'],
   themes: ['主题集合', '查看已有集合和标签。'],
-  walk: ['推荐浏览', '结合收藏、近期保存和较早作品逐件浏览。'],
+  walk: ['推荐浏览', '结合收藏、近期接收和较早作品逐件浏览。'],
   compact: ['紧凑浏览', '按名称、标签和类型快速查找。'],
 };
-export const shelfNames = {recent: '最近保存', related: '收藏相关推荐', older: '较早保存', all: '库中作品'};
-const modeIcons = {home: 'library', time: 'recent', themes: 'tags', walk: 'browse', compact: 'list'};
+export const shelfNames = {recent: '最近接收', related: '收藏相关推荐', older: '较早接收', all: '库中作品'};
+const modeIcons = {home: 'library', discover: 'search', time: 'recent', themes: 'tags', walk: 'browse', compact: 'list'};
 export const kinds = {image: '图片', animation: '动图', video: '视频', audio: '音频', group: '图集', other: '其他文件'};
 export const day = value => /^\d{4}-\d{2}-\d{2}/.test(value || '') ? value.slice(0, 10) : '时间未知';
 export const monthName = value => value === 'unknown' ? '时间未知' : String(value || '').replace(/^(\d{4})-(\d\d)$/, '$1 年 $2 月');
@@ -20,7 +22,7 @@ export function topicList(meta) {
   return [
     ...meta.collections.map(x => ({key: 'collection:' + x.id, name: x.name, kind: '我的智能集合', scope: JSON.parse(x.spec)})),
     ...meta.tags.filter(x => x.usage_count).sort((a, b) => b.usage_count - a.usage_count).map(x => ({
-      key: 'tag:' + x.id, name: x.name,
+      key: 'tag:' + x.id, name: x.name, aliases: x.aliases,
       kind: x.category_name ? '标签 · ' + x.category_name : '标签归集', scope: {tag_ids: [x.id]}
     })),
     {key: 'rule:favorites', name: '我的收藏', kind: '规则集合', scope: {collection: 'favorites'}},
@@ -101,7 +103,7 @@ export function createViews({esc, icon, title}) {
     return `<div class="rv-tool"><div class="rv-search-line">${search(s.q || '', topic ? '在「' + topic.name + '」内搜索' : '搜索全部作品或标签')}
       <details class="rv-filter"${s.tag || s.type || (s.scope && s.mode !== 'themes') ? ' open' : ''}><summary aria-controls="rv-filter-fields">${icon('filter')}筛选</summary></details>
       <label class="rv-check"><input type="checkbox" data-rfield="fav" ${s.fav ? 'checked' : ''}>仅看收藏</label>
-      ${showOrder ? select('order', '排序', [['newest', '最近保存'], ['oldest', '最早保存'], ['name', '名称'], ['size', '文件大小']], s.order || 'newest') : ''}</div>
+      ${showOrder ? select('order', '排序', [['newest', '最近接收'], ['oldest', '最早接收'], ['name', '名称'], ['size', '文件大小']], s.order || 'newest') : ''}</div>
       <div id="rv-filter-fields" class="rv-filter-fields">
       ${select('type', '媒体类型', opts, s.type)}${select('tag', '包含标签', [['', '全部标签'], ...tags.map(t => [t.id, t.name])], s.tag)}
       ${s.mode === 'themes' ? '' : select('scope', '浏览范围', [['', '全部作品'], ...topics.filter(t => !t.key.startsWith('tag:')).map(t => [t.key, t.name])], s.scope)}
@@ -115,9 +117,11 @@ export function createViews({esc, icon, title}) {
 
   function card(row, index, mode) {
     const compact = mode === 'compact';
+    const hit = row.search_match;
+    const match = row.discoveryReason || (hit ? (hit.member != null ? '组内 · ' : '') + matchLabels[hit.field] + ' · ' + hit.match : '');
     const poster = row.cover || row;
     return `<article class="rv-card"><button class="rv-work" data-rindex="${index}" aria-label="查看${esc(title(row) || `作品 ${row.id}`)}">${pic(poster.id, poster.media_type, 'thumb', mode === 'gallery' ? poster : null)}
-      <span class="rv-card-text"><small>${esc(kinds[row.media_type] || '文件')}${compact ? ' · ' + esc(day(row.imported_at)) : ''}</small><strong>${esc(title(row))}</strong>
+      <span class="rv-card-text"><small title="${esc(match)}">${esc(match || kinds[row.media_type] || '文件')}${compact ? ' · ' + esc(day(row.imported_at)) : ''}</small><strong>${esc(title(row))}</strong>
       ${compact && row.tags.length ? `<span class="rv-tagline">${row.tags.map(t => esc(t.name)).join(' / ')}</span>` : ''}</span></button>${star(row)}</article>`;
   }
 
@@ -129,7 +133,7 @@ export function createViews({esc, icon, title}) {
   function timeline(data) {
     const months = [['', '全部月份'], ...data.months.map(m => [m.month, monthName(m.month) + ' · ' + m.count])];
     if (data.month && !data.months.some(m => m.month === data.month)) months.push([data.month, monthName(data.month) + ' · 0']);
-    return `<div class="rv-timeline"><aside>${select('month', '保存月份', months, data.month)}</aside><div class="rv-dates"></div></div>`;
+    return `<div class="rv-timeline"><aside>${select('month', '接收月份', months, data.month)}</aside><div class="rv-dates"></div></div>`;
   }
 
   function timelineBatch(items, start) {

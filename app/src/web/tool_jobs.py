@@ -1,11 +1,12 @@
 """Read-only media tools. A job owns its inputs and exports, never library originals."""
 
 import json
+import hashlib
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from .. import paths, exporter
 from . import tool_library, tool_images, tool_av
@@ -15,6 +16,7 @@ IMAGE = ("image",)
 VIDEO = ("video", "animation")
 MEDIA = ("image", "animation", "video", "audio")
 TOOLS = {
+    "visual": ("视觉检索与主题展", 0, 1, IMAGE),
     "lookup": ("以图搜库", 1, 1, IMAGE), "compare": ("图片对比", 2, 2, IMAGE),
     "gaps": ("组图查缺", 0, 0, ()), "colors": ("按颜色找图", 0, 0, ()),
     "videoMatch": ("视频查重", 2, 24, ("video",)),
@@ -29,6 +31,48 @@ TOOLS = {
     "packageMedia": ("自定义导出", 1, 120, MEDIA),
 }
 MIB = 1024 * 1024
+
+
+OUTPUT_KINDS = {".png":"image", ".jpg":"image", ".jpeg":"image", ".webp":"image",
+                ".wav":"audio", ".mp4":"video", ".gif":"animation"}
+
+
+def selection(db, selected):
+    """Expand groups in the user's order without reading the media files."""
+    if not 1 <= len(selected) <= 120 or any(not 0 < i < 2**63 for i in selected):
+        raise ValueError("请选择 1 至 120 份文件。")
+    rows = db.get_media_many(selected)
+    if len(rows) != len(selected):
+        raise ValueError("所选作品已变化，请重新选择。")
+    items = {}
+    for row in rows:
+        members = db.group_page(row["id"], 0, 121) if row["media_type"] == "group" else [row]
+        if not members:
+            raise ValueError("选中了空组，请先取消选择。")
+        for member in members:
+            if member["missing"] or member["media_type"] not in MEDIA:
+                raise ValueError("所选作品含失效或不支持的文件，请重新选择。")
+            items[member["id"]] = {k:member[k] for k in ("id", "alias", "original_name", "media_type",
+                                                          "file_size", "width", "height", "duration", "file_name")}
+            if len(items) > 120:
+                raise ValueError("展开组后超过 120 件，请到工具里单独选择成员。")
+    return dict(items=list(items.values()))
+
+
+def output_source(service, tid, phone_owner, kinds):
+    """Use only the server's published primary output. No input path comes from a page."""
+    task = service.tasks.get(tid, {}) if isinstance(tid, str) else {}
+    if not task.get("tool") or task.get("status") != "completed" or task.get("phone_owner") != phone_owner:
+        raise ValueError("处理结果已过期或来自其他设备，请重新选择。")
+    result = task["result"]
+    route = unquote(result.get("download", ""))
+    filename = Path(route).name
+    root = service.root.resolve() / tid
+    target = root / filename
+    if (not filename or route != f"/download/{tid}/{filename}" or target.resolve() != target
+            or OUTPUT_KINDS.get(target.suffix.lower()) not in kinds or not target.is_file()):
+        raise ValueError("此结果无法用于当前工具。")
+    return target
 
 
 def receive(service, stream, length, resolve_media, *, phone_owner=None):
@@ -50,6 +94,8 @@ def receive(service, stream, length, resolve_media, *, phone_owner=None):
         raise ValueError("临时文件合计过大。")
     scratch = tempfile.TemporaryDirectory(dir=service.root, prefix="input-")
     sources, labels = [], []
+    prior_id = None
+    previous = {}
     try:
         for i, item in enumerate(inputs):
             if type(item) is int and 0 < item < 2**63:
@@ -58,6 +104,20 @@ def receive(service, stream, length, resolve_media, *, phone_owner=None):
                     raise ValueError("所选作品不可用，请重新选择。")
                 sources.append((item, resolve_media(row)))
                 labels.append((row["alias"] or row["original_name"] or "未命名")[:150])
+                continue
+            if isinstance(item, dict) and set(item) == {"result"} and tool != "packageMedia":
+                if prior_id is not None:
+                    raise ValueError("每次只能接续一个处理结果。")
+                prior_id = item["result"]
+                with service.lock:
+                    output = output_source(service, prior_id, phone_owner, kinds)
+                    prior_size = output.stat().st_size
+                    previous = service.tasks[prior_id].get("trace", {})
+                if (prior_size + length - size - 4 > 512 * MIB or
+                        (kinds == IMAGE and prior_size > 96 * MIB)):
+                    raise ValueError("处理结果超过当前工具的文件上限。")
+                sources.append((None, output))
+                labels.append(output.name)
                 continue
             if tool == "packageMedia" or type(item) is not dict or type(item.get("bytes")) is not int:
                 raise ValueError("文件参数无效。")
@@ -84,6 +144,15 @@ def receive(service, stream, length, resolve_media, *, phone_owner=None):
                 out.mkdir()
                 job = Job(service.db, tool, options, sources, out, cancel, progress)
                 result = job.execute(resolve_media)
+                if result.get("output_kind") and result["bytes"] <= 96 * MIB:
+                    target = out / Path(unquote(result["download"])).name
+                    with target.open("rb") as stream:
+                        digest = hashlib.file_digest(stream,"sha256").hexdigest()
+                    steps = [*previous.get("steps", []),name][-32:]
+                    origin = list(dict.fromkeys([*previous.get("ids", []),*(m for m,_ in sources if m)]))[:120]
+                    with service.lock:
+                        service.tasks[tid]["trace"] = dict(steps=steps,ids=origin,digest=digest)
+                    result["steps"] = steps
                 if tool in ("compare", "videoMatch"):
                     result["labels"] = labels
                 job.check()
@@ -97,7 +166,11 @@ def receive(service, stream, length, resolve_media, *, phone_owner=None):
                 scratch.cleanup()
 
         with service.lock:
-            ticket = service.submit(name, work, private=True)
+            if prior_id:
+                output_source(service, prior_id, phone_owner, kinds)
+            ticket = service.submit(name, work, private=True, retain_task=prior_id)
+            if prior_id:
+                service.tasks[ticket["task_id"]]["input_task"] = prior_id
             service.tasks[ticket["task_id"]].update(tool=tool, on_cancel=scratch.cleanup)
             if phone_owner is not None:
                 service.tasks[ticket["task_id"]]["phone_owner"] = phone_owner
@@ -154,7 +227,7 @@ class Job:
                 raise ValueError("文件已不可用。")
         if self.tool == "packageMedia":
             self.package()
-        elif self.tool in ("statistics", "audit", "colors", "gaps", "lookup"):
+        elif self.tool in ("statistics", "audit", "colors", "gaps", "lookup", "visual"):
             tool_library.run(self)
         elif self.tool == "inspect":
             if not tool_images.inspect(self):
@@ -163,6 +236,11 @@ class Job:
             tool_av.run(self)
         else:
             tool_images.run(self)
+        if "download" in self.result:
+            target = self.out / Path(unquote(self.result["download"])).name
+            kind = OUTPUT_KINDS.get(target.suffix.lower())
+            if kind:
+                self.result.update(output_kind=kind, bytes=target.stat().st_size)
         return self.result
 
     def package(self):

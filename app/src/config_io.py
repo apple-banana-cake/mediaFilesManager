@@ -344,6 +344,13 @@ def import_config_merge(database, zip_path, progress_cb=None) -> dict:
                     return []
             source_platforms = optional_table("platform")
             source_batches = optional_table("import_batch")
+            boards = optional_table("inspiration_board")
+            marks = optional_table("video_mark")
+            later = optional_table("organize_later")
+            histories = optional_table("tool_history")
+            origins = optional_table("tool_origin")
+            versions = optional_table("image_version")
+            different = optional_table("different_image")
             source_folders = {row['group_id']: (row['name'], bool(row.get('nested', 0)), row.get('label'))
                               for row in optional_table('group_folder')}
             source_collections = optional_table("smart_collection")
@@ -469,6 +476,51 @@ def import_config_merge(database, zip_path, progress_cb=None) -> dict:
                 database.set_media_cover_ref(target, cover_target, hidden)
 
         database.merge_web_metadata(source_db,media_map,author_map)
+        for board in boards[:40]:
+            try:
+                cards=[]
+                for item in json.loads(board["cards"]):
+                    if item.get("type")=="media":
+                        if item.get("id") not in media_map:
+                            continue
+                        item["id"]=media_map[item["id"]]
+                    cards.append(item)
+                database.edit_board(dict(name=board["name"],cards=cards))
+            except (ValueError,TypeError,AttributeError,RecursionError):
+                continue  # Same-name local boards take precedence.
+        for mark in marks:
+            if target:=media_map.get(mark["media_id"]):
+                try:
+                    database.edit_video_mark({**mark,"id":None,"media_id":target,"delete":False})
+                except ValueError:
+                    continue  # Preserve a local entry at the same time.
+        queued = [media_map[row["media_id"]] for row in later if row["media_id"] in media_map]
+        for start in range(0,len(queued),60):
+            database.queue_media(queued[start:start+60])
+        mapped_origins = {}
+        for row in origins:
+            if row["source_id"] in media_map:
+                mapped_origins.setdefault(row["result_id"],[]).append(media_map[row["source_id"]])
+        for row in histories:
+            target = media_map.get(row["media_id"])
+            if target and not database.media_history(target)["steps"]:
+                database.record_output(target,str(row["steps"]),mapped_origins.get(row["media_id"],[]))
+        families = {}
+        for row in versions:
+            mid = media_map.get(row["media_id"])
+            if mid:
+                families.setdefault(row["family"], []).append((not row["preferred"], mid))
+        for family in families.values():
+            members = list(dict.fromkeys(mid for _, mid in sorted(family)))
+            if 2 <= len(members) <= 60 and not any(database.version_members(mid) for mid in members):
+                try:
+                    database.edit_image_versions("join", members, members[0])
+                except ValueError:
+                    continue  # Keep conflicting local decisions.
+        for pair in different:
+            members = [media_map.get(pair[k]) for k in ("first_id", "second_id")]
+            if all(members) and len(set(members)) == 2 and members[1] not in database.version_members(members[0]):
+                database.edit_image_versions("ignore", members)
 
         for author in authors:
             if "cover_media_id" not in author.keys():

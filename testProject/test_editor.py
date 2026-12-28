@@ -27,6 +27,68 @@ class EditorTests(unittest.TestCase):
         self.tearDown()
         self.setUp()
 
+    def test_receipt_time_survives_reverse_confirmation_and_duplicate_import(self):
+        from src.searcher import SearchSpec
+        stamps = ["2020-04-30T23:59:58.001", "2020-05-01T09:10:11.010", "2020-05-01T09:10:11.090"]
+        with patch("src.web.import_drafts.receipt_time", side_effect=stamps):
+            local = self.upload_images()
+            capture = self.capture()
+        draft = self.post("/api/editor/upload", dict(upload_id=local))
+        items = draft["items"][::-1]
+        items[0].update(imported_at="2099-01-01", published_at="2019-12-01T00:00:00Z")
+        body = dict(upload_id=local, items=items, group_mode="group", group_name="分批接收")
+        self.post("/api/editor/draft", body)
+        self.restart_service()
+        self.assertFalse(self.db.list_individual_media())
+
+        def save(params):
+            with patch.object(self.service, "refresh_icons"):
+                task = self.task(self.post("/api/editor/save", params)["task_id"])
+            self.assertEqual(task["status"], "completed", task)
+            return task["result"]
+
+        captured = self.post("/api/editor/upload", dict(upload_id=capture))
+        newest, = save(dict(upload_id=capture, items=captured["items"]))["imported"]
+        group = save(body)
+        gid = group["group_id"]
+        later, earlier = self.db.get_group_media_ids(gid)
+        self.assertEqual([self.db.get_media(mid)["imported_at"] for mid in (earlier, later, newest)], stamps)
+        self.assertEqual(self.db.get_media(later)["published_at"], items[0]["published_at"])
+        self.assertEqual(self.db.get_media(gid)["imported_at"], stamps[1])
+        for sort, expected in (("newest", [newest, gid]), ("oldest", [gid, newest])):
+            rows = self.request("/api/media?sort=" + sort)[1]["items"]
+            self.assertEqual([row["id"] for row in rows], expected)
+        self.assertEqual(self.db.web_library_page(SearchSpec(collection="recent"), 0, 60, "newest")[1], 0)
+        self.assertTrue(all(batch["created_at"] > stamps[-1] for batch in self.db.list_import_batches()))
+        repeat = self.upload_images(count=1)
+        duplicate = save(dict(upload_id=repeat, items=self.service.editor_upload(repeat)["items"]))
+        self.assertEqual(duplicate["duplicates"], [earlier])
+        self.assertEqual(self.db.get_media(earlier)["imported_at"], stamps[0])
+
+    def test_legacy_receipt_time_from_private_files_and_interrupted_journal(self):
+        from datetime import datetime
+        old = datetime(2021, 5, 15, 13, 5, 7)
+        sealed = self.upload_images(count=1)
+        self.service.editor_upload(sealed)
+        interrupted = self.upload_images(variant=1, count=1)
+        with patch("src.web.import_drafts.receipt_time", return_value="2022-04-05T01:02:03.004"):
+            current = self.upload_images(variant=2, count=1)
+        for uid in (sealed, interrupted):
+            path, = self.service.uploads[uid]["files"]
+            os.utime(path, (old.timestamp(), old.timestamp()))
+            manifest = path.parent.parent / ("members.json" if uid == sealed else "received.jsonl")
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            (data["files"][0] if uid == sealed else data).pop()
+            manifest.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        self.restart_service()
+        for uid in (sealed, interrupted, current):
+            items = self.post("/api/editor/upload", dict(upload_id=uid))["items"]
+            task = self.task(self.post("/api/editor/save", dict(upload_id=uid, items=items))["task_id"])
+            self.assertEqual(task["status"], "completed", task)
+            mid, = task["result"]["imported"]
+            expected = "2022-04-05T01:02:03.004" if uid == current else old.isoformat(timespec="milliseconds")
+            self.assertEqual(self.db.get_media(mid)["imported_at"], expected)
+
     def test_restart_keeps_local_and_capture_drafts_until_confirmed_or_discarded(self):
         from src.web.server import LibraryService
         local = self.upload_images(count=3)
@@ -83,7 +145,9 @@ class EditorTests(unittest.TestCase):
     def test_restart_during_import_resumes_only_unfinished_files(self):
         from threading import Event
         from src import importer
-        uid = self.upload_images(count=3)
+        stamps = [f"2021-06-0{day}T12:00:00.000" for day in (1, 2, 3)]
+        with patch("src.web.import_drafts.receipt_time", side_effect=stamps):
+            uid = self.upload_images(count=3)
         items = self.service.editor_upload(uid)["items"]
         items[0]["alias"] = "第一件的名称"
         body = dict(upload_id=uid, items=items, group_mode="group", group_name="中断后继续")
@@ -107,6 +171,7 @@ class EditorTests(unittest.TestCase):
             self.assertEqual(finished["status"], "completed", finished)
             self.assertEqual(retry.call_count, 2)
         self.assertEqual(finished["result"]["imported"][0], mid)
+        self.assertEqual([self.db.get_media(i)["imported_at"] for i in finished["result"]["imported"]], stamps)
         self.assertEqual(len(self.db.list_import_batches()), 1)
         self.assertEqual(self.db.get_media(mid)["alias"], "第一件的名称")
         self.assertEqual(self.db.get_group_media_ids(self.db.get_media(mid)["group_id"]), finished["result"]["imported"])
@@ -583,6 +648,119 @@ os._exit(40)
             self.assertEqual(retry["issues"]["missing"],["c"])
             self.assertEqual(model.call_count,3)  # Keep the valid first pass and retry just the missing IDs.
             self.assertEqual(json.loads(model.call_args.args[1].split("Input data:\n")[1])["current"],[[1,"b"],[2,"c"]])
+
+    def test_ai_import_stream_one_call_incremental_receipts_and_errors(self):
+        from src.web import ai_api
+        route="/api/ai/tag/stream"
+        profile=self.service.ai_connections.change(dict(name="Local",format="responses",base="http://localhost:11434/v1",model="v"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=profile),True)
+        batches=[dict(upload_id=self.upload_images(variant=i,count=1),common={word:"物品"},
+                      items=[dict(file="local-0.png",title=word,reuse="auto")]) for i,word in enumerate(["伞","书"])]
+        body=dict(profile_id=profile,batches=batches,rule_id="accurate")
+        def submit():
+            return [json.loads(line) for line in self.post(route,body).splitlines()]
+        from email.message import Message
+        def stream(*records):
+            response=io.BytesIO("".join("data: "+json.dumps(event)+"\n\n" for event in records).encode())
+            response.headers=Message()
+            response.headers["Content-Type"]="text/event-stream"
+            return response
+        def delta(text):
+            return dict(type="response.output_text.delta",delta=text)
+        packets=[delta('{"item":1,"ad'),delta('d":[1]}\n{"item":'),delta('2,"add":[1]}'),
+                 dict(type="response.completed",response=dict(usage=dict(input_tokens=30,output_tokens=10)))]
+        with patch.object(ai_api,"build_opener") as opener:
+            model=opener.return_value.open
+            model.return_value=stream(*packets)
+            self.assertEqual(self.request(route,body,{"X-Library-Token":""})[0],403)
+            events=submit()
+            model.assert_called_once()
+            data=json.loads(model.call_args.args[0].data)
+            self.assertTrue(data["stream"])
+            self.assertEqual(len(data["input"]),3)
+            for turn,word in zip(data["input"][1:],["伞","书"]):
+                self.assertIn(word,turn["content"][0]["text"])
+                self.assertEqual(turn["content"][1]["type"],"input_image")
+            self.assertEqual(events[-1],dict(kind="result",value=dict(requests=1,usage=dict(input=30,output=10))))
+            results=[e["value"] for e in events if e["kind"]=="item"]
+            self.assertEqual([(r["index"],r["suggestions"][0]["name"]) for r in results],[(0,"伞"),(1,"书")])
+            batches[0]["items"][0]["completed"]=results[0]["receipt"]
+            cached=submit()
+            model.assert_called_once()
+            self.assertEqual(cached[-1]["value"]["requests"],0)
+            self.assertTrue(cached[1]["value"]["unchanged"])
+            self.assertTrue(cached[3]["value"]["reused"])
+            batches[1]["items"][0]["file"]="../invalid"
+            self.assertEqual(submit()[-1]["kind"],"error")
+            model.assert_called_once()
+        batches[1]["items"][0]["file"]="local-0.png"
+        for group in batches:
+            group["items"][0]["reuse"]="refresh"
+        for bad in ('{"item":1,"add":[1]}','{"item":7,"add":[1]}','{"add":[1]}','{"item":2,"add":',''):
+            with patch.object(ai_api,"request",return_value={"output":[{"content":[{"type":"output_text",
+                    "text":'{"item":1,"add":[1]}\n'+bad}]}]}):
+                events=submit()
+                self.assertEqual(events[-1]["kind"],"error")
+                self.assertEqual([e["value"]["index"] for e in events if e["kind"]=="item"],[0])
+        batches[0]["items"][0]["title"]="中断后继续"
+        with patch.object(ai_api,"build_opener") as opener:
+            opener.return_value.open.return_value=stream(delta('{"item":1,"add":[1]}\n{"item":2'))
+            events=submit()
+            self.assertEqual(events[-1]["kind"],"error")
+            self.assertIn("结束信号",events[-1]["value"])
+            self.assertEqual([e["value"]["index"] for e in events if e["kind"]=="item"],[0])
+            batches[0]["items"][0]["reuse"]="auto"
+            opener.return_value.open.return_value=stream(delta('{"item":1,"add":[1]}'),packets[-1])
+            resumed=submit()
+            self.assertEqual(resumed[-1]["kind"],"result")
+            self.assertTrue(resumed[1]["value"]["reused"])
+            data=json.loads(opener.return_value.open.call_args.args[0].data)
+            self.assertEqual(len(data["input"]),2)
+            self.assertIn("书",data["input"][1]["content"][0]["text"])
+        self.assertEqual(self.service.tag_writers,0)
+        self.assertIsNone(self.db.find_tag("伞",None))
+
+    def test_ai_import_stream_capacity_plan_split_and_hard_budget(self):
+        from src.web import ai_api
+        from urllib.error import HTTPError
+        profile=self.service.ai_connections.change(dict(name="容量",format="responses",base="http://localhost:11434/v1",model="v"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=profile),True)
+        body=dict(profile_id=profile,batches=[dict(upload_id=self.upload_images(variant=i,count=1),
+                  items=[dict(file="local-0.png",title="容量"+str(i),reuse="refresh")]) for i in range(3)])
+        def submit(**options):
+            raw=self.post("/api/ai/tag/stream",dict(body,**options))
+            return [json.loads(line) for line in raw.splitlines()]
+        def reply(n):
+            output="".join(json.dumps(dict(item=i+1,add=[]))+"\n" for i in range(n))
+            return dict(output=[dict(content=[dict(type="output_text",text=output)])],usage=dict(input_tokens=20,output_tokens=5))
+        with patch.object(ai_api,"request") as model:
+            plan=submit(max_images=2,estimate_only=True)[-1]["value"]
+            self.assertEqual((plan["images"],plan["planned"],plan["works"]),(3,2,3))
+            self.assertGreater(plan["input_bytes"],1000)
+            for invalid in (0,True,101,"1"):
+                self.assertEqual(submit(max_requests=invalid)[-1]["kind"],"error")
+            model.assert_not_called()
+            model.side_effect=[ai_api.AIConnectionError("大",413),reply(2),reply(1)]
+            events=submit()
+            self.assertEqual([len(call.args[2]["input"]) for call in model.call_args_list],[4,3,2])
+            self.assertEqual([e["value"]["index"] for e in events if e["kind"]=="item"],[0,1,2])
+            self.assertEqual(events[-1]["value"],dict(requests=2,attempts=3,usage=dict(input=40,output=10),reports=dict(input=2,output=2)))
+            model.side_effect=[reply(1)]
+            events=submit(max_images=1,max_requests=1)
+            self.assertIn("请求上限",events[-1]["value"])
+            self.assertEqual(sum(e["kind"]=="item" for e in events),1)
+        with patch.object(ai_api,"build_opener") as opener:
+            http=opener.return_value.open
+            def reject(status,msg):
+                return HTTPError("http://localhost",status,"error",{},io.BytesIO(msg.encode()))
+            http.side_effect=[reject(400,'{"error":{"code":"context_length_exceeded","message":"input"}}'),
+                              reject(429,'too many images')]
+            events=submit()
+            self.assertEqual(http.call_count,2)
+            self.assertIn("429",events[-1]["value"])
+            http.side_effect=[reject(400,"stream not supported")]
+            self.assertIn("请求上限",submit(max_requests=1)[-1]["value"])
+            self.assertEqual(http.call_count,3)
 
     def test_ai_staged_preview_and_failure_leave_import_untouched(self):
         uid=self.upload_images(count=1)

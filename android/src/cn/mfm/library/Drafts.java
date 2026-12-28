@@ -102,6 +102,7 @@ final class Drafts {
                     if (size == 0) throw new IOException("空文件：" + file);
                 }
                 items.put(new JSONObject().put("file",file).put("original_name",file).put("media_type",type)
+                    .put("received_ms",System.currentTimeMillis())
                     .put("alias","").put("notes","").put("description","").put("favorite",false)
                     .put("links",new JSONArray()).put("tags",new JSONArray()).put("authors",new JSONArray()));
             }
@@ -202,11 +203,14 @@ final class Drafts {
             remote=peer.json("/api/upload/start",new JSONObject()).getString("upload_id");
             byte[] buf=new byte[128*1024];
             for (int i=0;i<items.length();i++) {
-                String name=items.getJSONObject(i).getString("file");
+                JSONObject item=items.getJSONObject(i);
+                String name=item.getString("file");
                 File source=file(id,name);
                 HttpsURLConnection c=peer.open("/api/upload/file?id="+remote+"&name="+Uri.encode(name),true);
                 try {
                     c.setRequestProperty("Content-Type","application/octet-stream");
+                    // Legacy drafts also contain a fresh private copy, never the original URI.
+                    c.setRequestProperty("X-MFM-Received-Ms",Long.toString(item.optLong("received_ms",source.lastModified())));
                     c.setFixedLengthStreamingMode(source.length());
                     try (InputStream in=new FileInputStream(source); OutputStream out=c.getOutputStream()) {
                         long done=0;

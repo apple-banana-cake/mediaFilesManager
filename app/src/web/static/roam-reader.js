@@ -1,3 +1,4 @@
+import {rememberView} from '/discovery.js';
 import {bindDetailDismiss} from '/controls.js';
 import {previewMarkup} from '/playback.js';
 const MEDIA_PAGE = 60;
@@ -10,7 +11,7 @@ async function fetchSequence(api, source, page) {
   return {...source,ids:items.map(row=>row.id),index:0,page,total};
 }
 
-export function createRoamReader({dialog, api, meta, esc, title, icon, openItem, fail, changed, reportRoamFailure}) {
+export function createRoamReader({reading,dialog, api, meta, esc, title, icon, openItem, fail, changed, reportRoamFailure, share}) {
   const $ = selector => dialog.querySelector(selector);
   const previous = $('[data-reader=previous]');
   const next = $('[data-reader=next]');
@@ -21,6 +22,12 @@ export function createRoamReader({dialog, api, meta, esc, title, icon, openItem,
   const infoToggle = $('[data-reader=info]');
   const favorite = $('[data-reader=favorite]');
   const detail = $('[data-reader=detail]');
+  const send = document.createElement('button');
+  send.type = 'button';
+  send.className = 'button subtle';
+  send.dataset.reader = 'share';
+  send.hidden = true;
+  if (share) infoToggle.after(send);
   function showInfo(open) {
     infoToggle.setAttribute('aria-expanded',String(open));
     infoPanel.hidden=!open;
@@ -62,6 +69,7 @@ export function createRoamReader({dialog, api, meta, esc, title, icon, openItem,
   }
 
   function release() {
+    send.hidden = true;
     rotationTools.hidden = true;
     for (const player of stage.querySelectorAll('audio,video')) {
       player.pause();
@@ -106,6 +114,7 @@ export function createRoamReader({dialog, api, meta, esc, title, icon, openItem,
       const row = await api('/api/detail?id=' + id + '&roam=1');
       if (ticket !== request) return;
       current = row;
+      if (!row.missing) rememberView(meta().library_id,row.id);
       const name=title(row);
       $('.roam-reader-name').textContent = name;
       const group = row.media_type === 'group';
@@ -118,11 +127,20 @@ export function createRoamReader({dialog, api, meta, esc, title, icon, openItem,
       const typeName={image:'图片',animation:'动图',video:'视频',audio:'音频',group:'图集',other:'其他文件'}[row.media_type]||'文件';
       const info=[typeName,source?.width && source?.height && source.width+' × '+source.height,
         source?.lossy_size>0 && !source.lossy_pending && '库内文件已做有损压缩',
-        row.imported_at && row.imported_at.slice(0,10)+' 保存',row.authors.map(a=>a.name).join('、'),
+        row.imported_at && row.imported_at.slice(0,10)+' 接收',row.authors.map(a=>a.name).join('、'),
         row.tags.map(t=>t.name).join(' / '),sequence.topic].filter(Boolean);
       infoPanel.textContent=info.join(' · ');
+      if(!group&&!row.missing){
+        reading.follow(row,player);
+        const mark=document.createElement('button');
+        mark.type='button';mark.className='button';mark.textContent='保存接续位置';
+        mark.onclick=()=>reading.publish({id:row.id,seconds:player?.currentTime||0});
+        infoPanel.append(' ',mark);
+      }
       paintFavorite(row.favorite);
       detail.textContent=group?'阅读此组':'作品详情';
+      send.hidden=!share || row.missing || (group && !row.member_count);
+      send.textContent=group?'分享整组 ZIP':'分享';
       favorite.disabled=detail.disabled=infoToggle.disabled=false;
       if(row.missing){
         reportRoamFailure('roam.file_missing');
@@ -219,6 +237,11 @@ export function createRoamReader({dialog, api, meta, esc, title, icon, openItem,
       close: () => close(),
       retry: () => show(),
       info: () => showInfo(infoPanel.hidden),
+      share: () => {
+        if (!current || busy) return;
+        stage.querySelector('video,audio')?.pause();
+        return share(current);
+      },
       detail: async () => {
         stage.querySelector('video,audio')?.pause();
         if (current) {

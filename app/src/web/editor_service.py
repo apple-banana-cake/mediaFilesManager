@@ -94,7 +94,8 @@ class EditorService(CaptureService):
         result = importer.import_files(self.db, files, subdir, "copy", progress, cancel,
                                        recognize_folders=False, animation_files=upload.get("animation_files", ()),
                                        annotations=annotations, defer_finish=True,
-                                       batch_id=batch_id, copy_stage=upload["root"].parent)
+                                       batch_id=batch_id, copy_stage=upload["root"].parent,
+                                       received_at=upload["received_at"])
         if previous:
             for field in ("imported", "duplicates", "fallback"):
                 result[field] = previous[field] + result[field]
@@ -241,6 +242,12 @@ class EditorService(CaptureService):
                         duplicate_edits.append({"id": next(iter(result["file_ids"].values()))})
                 if edits or duplicate_edits:
                     tag_map=self.db.save_editor([*edits,*duplicate_edits],taxonomy)
+                trace=upload.get("trace")
+                if trace:
+                    for path in files.values():
+                        mid=result["file_ids"].get(str(path))
+                        if mid in imported and upload["digests"].get(path)==trace["digest"]:
+                            self.db.record_output(mid," → ".join(trace["steps"]),trace["ids"])
                 if upload.get('work_key'):
                     members = [(position, result['file_ids'][str(path)]) for position, path in
                                zip(upload['work_positions'], upload['capture_files'])

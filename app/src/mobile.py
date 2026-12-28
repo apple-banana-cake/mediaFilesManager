@@ -25,10 +25,10 @@ from .web.server import Handler, MAX_UPLOAD, page_id, safe_path
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 READ = set("""
 bootstrap media roam/items roam roam/themes detail members groups authors author-profile
-author-feed cover-candidates archives tasks similar tools/picker tools/page storage/pixels
+author-feed cover-candidates archives tasks similar versions organize reading boards tools/picker tools/selection tools/page storage/pixels
 """.split())
 WRITE = set("""
-editor/save selection task/cancel similar storage/pixels export convert tags/apply-review tags/move
+editor/save roam/discover selection task/cancel similar versions organize reading boards video-mark storage/pixels export convert tags/apply-review tags/move
 group/add annotations undo redo alias rename cover group group/rename group/member remove
 restore collection settings manage ai/profiles ai/models ai/tag ai/organize-tags
 ai/organize-tags/stream ai/review-release upload/start upload/discard
@@ -420,7 +420,8 @@ class PhoneHandler(Handler):
                 temp.seek(0)
                 with svc.lock:
                     self.require_upload(uid, device)
-                    result = svc.upload_file(uid, name, temp, length)
+                    result = svc.upload_file(uid, name, temp, length,
+                                             phone_ms=self.headers.get("X-MFM-Received-Ms"))
                 return self.json(result)
         if not 0 <= length <= 8 * 1024 * 1024:
             raise ValueError("请求过大")
@@ -454,6 +455,21 @@ class PhoneHandler(Handler):
             return self.json({})
         if route in ("/api/phone/transfer", "/api/phone/receipt"):
             return self.json(self.transfer(route, device, body))
+        if route == "/api/ai/tag/stream":
+            from .web import ai_batch
+            # Only computer drafts already handed to this device may be read together.
+            page_id.set(owner)
+            with svc.lock:
+                for group in ai_batch.batches(body):
+                    remote = re.fullmatch(r"pc-([0-9a-f]{32})", group["upload_id"])
+                    if not remote:
+                        raise ValueError("请先把手机本地批次传到电脑待导入，再接手打标。")
+                    batch = svc.uploads.get(remote[1])
+                    if (not batch or not batch.get("sealed") or batch.get("phone_owner")
+                            or batch.get("editor_page") != owner):
+                        raise PermissionError
+                    group["upload_id"] = remote[1]
+            return self.stream_tag_review(body, imports=True)
         remote = re.fullmatch(r"pc-([0-9a-f]{32})", str(body.get("upload_id", "")))
         if remote:
             if route not in ("/api/editor/upload", "/api/editor/draft", "/api/editor/handoff",
@@ -470,6 +486,7 @@ class PhoneHandler(Handler):
                         raise ValueError("此批次正在其他页面处理，请先在原编辑页交接。")
                     result = svc.post(route, body)
                     batch["manual_claim"] = True
+                    batch.pop("to_desktop", None)
                     result["upload_id"] = "pc-" + uid
                 elif batch.get("editor_page") != owner:
                     raise ValueError("此批次已交接，请重新打开。")
@@ -495,6 +512,8 @@ class PhoneHandler(Handler):
             raise PermissionError
         if not remote and (body.get("upload_id") or route == "/api/upload/discard"):
             self.require_upload(body["upload_id"], device)
+        if route == "/api/upload/start" and "from_tool" in body:
+            raise PermissionError
         result = svc.post(route, body)
         if route == "/api/settings":
             result = {k: v for k, v in result.items() if k in PREFS}
@@ -527,6 +546,8 @@ class PhoneHandler(Handler):
         page_id.set(owner)
         uid = svc.post("/api/upload/start", {})["upload_id"]
         try:
+            with svc.lock:
+                svc.uploads[uid]["trace"]=svc.tasks.get(tid,{}).get("trace")
             with target.open("rb") as stream:
                 svc.upload_file(uid, target.name, stream, target.stat().st_size)
             with svc.lock:
@@ -565,7 +586,7 @@ class PhoneHandler(Handler):
             import_drafts.save_members(upload)
             upload.pop("phone_owner")
             upload.pop("editor_page", None)
-            upload.update(sealed=True, pending_capture=True, manual_claim=True, capture_auto_open=False)
+            upload.update(sealed=True, pending_capture=True, manual_claim=True, to_desktop=True, capture_auto_open=False)
             return {"pending": True}
 
     def require_upload(self, uid, device):

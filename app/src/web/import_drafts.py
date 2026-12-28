@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 from .. import importer
@@ -24,10 +25,19 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def receipt_time(phone_ms=None):
+    """Local library time when a private copy finished being written."""
+    now = datetime.now()
+    if phone_ms and re.fullmatch(r"[1-9][0-9]{12}", phone_ms):
+        # A paired phone may have staged this file long before uploading it.
+        now = min(now, datetime.fromtimestamp(int(phone_ms) / 1000))
+    return now.isoformat(timespec="milliseconds")
+
+
 def record_file(upload, path):
     # Append only after the entire file has been received. A killed upload
     # leaves at most one incomplete final line, never a selectable partial file.
-    row = [path.relative_to(upload["root"]).as_posix(), upload["digests"][path]]
+    row = [path.relative_to(upload["root"]).as_posix(), upload["digests"][path], upload["received_at"][path]]
     with (upload["root"].parent / "received.jsonl").open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -37,8 +47,10 @@ def save_members(upload):
     original = upload.get("capture_files", upload["files"])
     kept = set(upload["files"])
     files = [[path.relative_to(root).as_posix(), upload["digests"][path], path in kept,
-              path in upload.get("animation_files", ())] for path in original]
+              path in upload.get("animation_files", ()), upload["received_at"][path]] for path in original]
     data = {"files": files, "incomplete": upload.get("incomplete", False)}
+    if upload.get("trace"):
+        data["trace"]=upload["trace"]
     if upload.get("transfer"):
         data["transfer"] = upload["transfer"]
     if upload.get("capture"):
@@ -65,12 +77,14 @@ def load_upload(folder):
     if root.resolve() != root or not root.is_dir():
         raise ValueError("导入目录无效")
     members = folder / "members.json"
-    upload = dict(root=root, files=[], digests={}, state="uploading", pending_capture=True,
+    upload = dict(root=root, files=[], digests={}, received_at={}, state="uploading", pending_capture=True,
                   capture_auto_open=False, restored=True, sealed=True)
     if members.exists():
         data = read_json(members)
+        if data.get("trace"):
+            upload["trace"]=data["trace"]
         if data.get("transfer"):
-            upload.update(transfer=data["transfer"], manual_claim=True)
+            upload.update(transfer=data["transfer"], manual_claim=True, to_desktop=True)
         upload["incomplete"] = data.get("incomplete", False)
     else:
         rows = []
@@ -80,13 +94,13 @@ def load_upload(folder):
         with journal.open("rb") as received:
             for line in received:
                 if line.endswith(b"\n"):
-                    name, digest = json.loads(line)
-                    rows.append([name, digest, True, False])
+                    name, digest, *stamp = json.loads(line)
+                    rows.append([name, digest, True, False, *stamp])
         data = {"files": rows}
         upload["incomplete"] = True
     if len(data["files"]) > 20000:
         raise ValueError("导入成员过多")
-    for name, digest, keep, animation in data["files"]:
+    for name, digest, keep, animation, *stamp in data["files"]:
         path = root / name
         if (not name or path.resolve() != path or not path.is_relative_to(root)
                 or path.relative_to(root).as_posix() != name or ":" in name
@@ -94,6 +108,16 @@ def load_upload(folder):
             raise ValueError("导入成员无效")
         if keep and not path.is_file():
             raise ValueError("待导入文件缺失")
+        if stamp:
+            if len(stamp) != 1 or datetime.fromisoformat(stamp[0]).isoformat(timespec="milliseconds") != stamp[0]:
+                raise ValueError("导入接收时间无效")
+            received_at = stamp[0]
+        else:
+            # Older drafts were streamed into fresh private files. Their write
+            # time is independent of the original file's dates and editor saves.
+            staged = path if keep else folder / "staging"
+            received_at = datetime.fromtimestamp(staged.stat().st_mtime).isoformat(timespec="milliseconds")
+        upload["received_at"][path] = received_at
         upload["digests"][path] = digest
         if keep:
             upload["files"].append(path)

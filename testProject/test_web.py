@@ -19,6 +19,52 @@ from src.web.server import LibraryService, LocalServer
 
 
 class WebTests(unittest.TestCase):
+    def test_version_family_ignore_restore_and_merge(self):
+        from src import config_io, storage_analysis
+        route="/api/versions"
+        db=self.db
+        mids=[db.insert_media(f"version-{i}.png",f"media/version-{i}.png",f"版本{i}","image",100,3,4)
+              for i in range(3)]
+        a,b,c=mids
+        db.save_editor([dict(id=a,notes="保留备注",links=[dict(url="https://example.org/work",alias="")])])
+        def apply(op,ids,preferred=None):
+            return self.post(route,dict(op=op,ids=ids,preferred=preferred))
+        self.assertEqual(self.request(route,dict(op="join",ids=mids,preferred=a),{"X-Library-Token":""})[0],403)
+        self.assertEqual(apply("compare",[a,b])["items"][0]["notes"],"保留备注")
+        apply("ignore",[b,a])
+        result=dict(groups=[[dict(id=m) for m in [a,b]]])
+        self.assertEqual(storage_analysis.comparison_page(db,result,0)["count"],0)
+        self.assertEqual(self.request(route,dict(op="join",ids=[a,b],preferred=a))[0],400)
+        apply("restore",[a,b])
+        self.assertEqual(storage_analysis.comparison_page(db,result,0)["count"],1)
+        apply("join",[a,b],b)
+        apply("ignore",[b,c])
+        self.assertEqual(self.request("/api/detail?id="+str(a))[1]["versions"],[b,a])
+        self.assertEqual(self.request(route,dict(op="join",ids=[a,c],preferred=a))[0],400)
+        self.assertEqual(self.request(route,dict(op="ignore",ids=[a,b]))[0],400)
+        self.assertEqual(db.version_members(a),[b,a])
+        apply("primary",[a,b],a)
+        archive=db.prepare_archive(b)
+        db.delete_media(b)
+        db.restore_archive(archive)
+        self.assertEqual(db.version_members(a),[a,b])
+        self.assertEqual(db.different_images(),[(b,c)])
+        self.assertIsNone(db.get_media(a)["group_id"])
+        archive=paths.DATA_DIR/"version-fixture.zip"
+        config_io.export_config(db,archive,include_thumbs=False)
+        target=Database(paths.DATA_DIR/"version-target.db")
+        try:
+            target.insert_media("other.png","media/other.png","其他","image",100,2,2)
+            config_io.import_config_merge(target,archive)
+            mapped=[target.get_media_by_rel_path(f"media/version-{i}.png")["id"] for i in range(3)]
+            self.assertNotEqual(mapped[0],a)
+            self.assertEqual(target.version_members(mapped[1]),mapped[:2])
+            self.assertEqual(target.different_images(),[tuple(mapped[1:])])
+        finally:
+            target.close()
+        apply("detach",[a])
+        self.assertEqual(self.request(route)[1]["groups"],[])
+
     def test_extension_setup_only_opens_this_projects_folder(self):
         route = "/api/extension/setup"
         folder = paths.APP_DIR / "extension"
@@ -75,6 +121,46 @@ class WebTests(unittest.TestCase):
                     screenshot.load()
         for route in ("/guide-images/", "/guide-images/missing-1.webp", "/guide-images/../app.js"):
             self.assertEqual(self.request(route)[0], 404)
+
+    def test_local_read_reuse_rechecks_headers_and_preserves_close(self):
+        client = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.addCleanup(client.close)
+        def read(path, headers=None):
+            client.request("GET", path, headers=headers or {})
+            response = client.getresponse()
+            response.read()
+            return response
+        resp = read("/app.js")
+        self.assertFalse(resp.will_close)
+        connection = client.sock
+        self.assertEqual(read("/app.js", {"If-None-Match":resp.getheader("ETag")}).status, 304)
+        self.assertEqual(read("/api/media").status, 200)
+        self.assertIs(client.sock, connection)
+        self.assertEqual(read("/api/media", {"Origin":"https://example.invalid"}).status, 403)
+        self.assertIsNone(client.sock)
+        for headers in ({"Connection":"close"}, {"Content-Length":"0"}, {"Range":"bytes=0-1"}):
+            self.assertTrue(read("/app.js", headers).will_close)
+        self.assertFalse(read("/grid-speed.js").will_close)
+        client.request("POST", "/api/reading", body=b"{}")
+        response = client.getresponse()
+        response.read()
+        self.assertEqual(response.status, 403)
+        self.assertTrue(response.will_close)
+
+    def test_local_read_reuse_reserves_workers_and_releases_idle(self):
+        clients = []
+        for i in range(9):
+            client = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=4)
+            self.addCleanup(client.close)
+            clients.append(client)
+            client.request("GET", "/api/media")
+            response = client.getresponse()
+            response.read()
+            self.assertEqual(response.will_close, i >= 8)
+        self.server.shutdown()
+        start = time.monotonic()
+        self.server.server_close()
+        self.assertLess(time.monotonic() - start, 1.5)
 
     def test_cache_revalidation_only_for_static_files(self):
         _, content, headers = self.request("/app.js")
@@ -247,6 +333,250 @@ class WebTests(unittest.TestCase):
         self.assertFalse(list(self.service.root.glob("input-*")))
         if not fails:
             return task["result"], tid
+
+    def test_workshop_continue_output_and_expand_selection(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (80,60), "#357777").save(buf, "PNG")
+        data = buf.getvalue()
+        a, b = self.media("left",data), self.media("right",data)
+        gid = self.db.create_group("sails",[b,a])
+        rows = self.request(f"/api/tools/selection?ids={gid}")[1]["items"]
+        self.assertEqual([r["id"] for r in rows], [b,a])
+        self.assertNotIn("rel_path",rows[0])
+        result, tid = self.tool_request("collage",[b,a],layout="horizontal",edge=70)
+        self.assertEqual(result["output_kind"],"image")
+        cropped, _ = self.tool_request("crop",[{"result":tid}],width=30,height=40)
+        self.assertEqual(Image.open(io.BytesIO(self.request(cropped["download"])[1])).size,(30,40))
+        self.assertEqual(self.request("/api/tools/selection?ids=99999")[0],400)
+        archive, zid = self.tool_request("split",[a],columns=2)
+        self.assertNotIn("output_kind",archive)
+        for tool,items in (("crop",[{"result":zid}]), ("videoClip",[{"result":tid}]),
+                           ("crop",[{"result":"../bad"}]), ("crop",[{"result":tid,"path":"fake"}]),
+                           ("packageMedia",[{"result":tid}]),("collage",[{"result":tid},{"result":tid}])):
+            header=json.dumps(dict(tool=tool,inputs=items)).encode()
+            self.assertEqual(self.request("/api/tools/run",len(header).to_bytes(4,"big")+header)[0],400)
+        self.assertEqual(self.db.count_media(),1)
+
+    def test_inspiration_board_bounds_concurrency_and_merge(self):
+        from src import config_io
+        mid=self.media("board-fixture")
+        route="/api/boards"
+        self.assertIsNone(self.request(route)[1]["board"])
+        items=[dict(type="media",id=mid,x=5,y=7,w=350,h=220,zoom=180,cx=70),
+               dict(type="note",text="便签 <b>字面</b>"),dict(type="color",color="#5db469")]
+        data=dict(name="参考",cards=items)
+        self.assertEqual(self.request(route,data,{"X-Library-Token":""})[0],403)
+        for invalid in (dict(type="path"),dict(type="media",id=999999),dict(type="note",text="x"*1001),
+                        dict(type="color",color="url(x)"),dict(type="note",x=2390),dict(type="media",id=True)):
+            self.assertEqual(self.request(route,dict(data,cards=[invalid]))[0],400)
+        board=self.post(route,data)["board"]
+        self.assertEqual(board["cards"][0]["zoom"],180)
+        updated=self.post(route,dict(board,name="灵感"))["board"]
+        self.assertEqual(self.request(route,board)[0],400)
+        self.assertEqual(self.request(route,dict(updated,cards=items*34))[0],400)
+        self.assertEqual(self.request(route)[1]["board"]["cards"],updated["cards"])
+        package=paths.DATA_DIR/"boards-fixture.zip"
+        config_io.export_config(self.db,package,include_thumbs=False)
+        dest=Database(paths.DATA_DIR/"boards-target.db")
+        try:
+            dest.insert_media("other.png","media/other.png","其他","image",100,2,2)
+            config_io.import_config_merge(dest,package)
+            mapped=dest.boards()["board"]["cards"][0]["id"]
+            self.assertNotEqual(mid,mapped)
+            self.assertEqual(dest.get_media(mapped)["original_name"],"board-fixture.png")
+        finally:dest.close()
+        self.post(route,dict(updated,delete=True))
+        self.assertIsNone(self.request(route)[1]["board"])
+        self.assertIsNotNone(self.db.get_media(mid))
+
+    def test_visual_library_long_scan_reuses_features_and_refreshes_edits(self):
+        from src.db import ThumbnailCache
+        from src import importer
+        from src.web import thumb_index
+
+        mids = []
+        for i in range(5):
+            mid = self.media(f"scan-{i}")
+            path = importer.thumbnail_path(mid)
+            path.parent.mkdir(exist_ok=True, parents=True)
+            Image.new("RGB", (60, 40), "blue").save(path)
+            mids.append(mid)
+
+        def blue_pictures():
+            result, tid = self.tool_request("visual", query="蓝色")
+            self.assertEqual(result["pages"], 1)
+            rows = self.request("/api/tools/page?id=" + tid + "&page=0")[1]["items"]
+            return {row["id"] for row in rows}
+
+        # Scan more pictures than fit. Uncached tail entries must still be ranked.
+        with patch.object(ThumbnailCache, "limit", 3), patch.object(thumb_index, "_decode", wraps=thumb_index._decode) as decode:
+            self.assertEqual(blue_pictures(), set(mids))
+            decode.reset_mock()
+            self.assertEqual(blue_pictures(), set(mids))
+            self.assertEqual(decode.call_count, 2)
+            Image.new("RGB", (120, 90), "red").save(importer.thumbnail_path(mids[-1]))
+            self.assertEqual(blue_pictures(), set(mids[:-1]))
+
+    def test_visual_index_background_reopen_color_and_fallback(self):
+        from src import importer
+        from src.db import ThumbnailCache
+        from src.web import thumb_index
+        mid = self.media("persist")
+        path = importer.thumbnail_path(mid)
+        Image.new("RGB", (64, 48), "#579dc9").save(path)
+        self.service.thumb_index.pending.set()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with ThumbnailCache(self.db.path) as cache:
+                if cache.fetch([mid], "present"):
+                    break
+            time.sleep(.1)
+        else:
+            self.fail("background index not built")
+        with patch.object(thumb_index, "_decode", side_effect=AssertionError("decoded an unchanged thumbnail")):
+            self.assertEqual(self.tool_request("colors", color="#579dc9")[0]["count"], 1)
+            self.assertEqual(self.tool_request("visual", query="冷色")[0]["count"], 1)
+        path.unlink()
+        self.assertEqual(self.tool_request("colors")[0]["count"], 0)
+        Image.new("RGB", (53, 45), "#579dc9").save(path)
+        # A corrupt independent cache must not prevent direct computation.
+        ThumbnailCache(self.db.path).path.write_bytes(b"not a database")
+        self.assertEqual(self.tool_request("colors")[0]["count"], 1)
+        self.assertEqual(self.tool_request("visual", query="冷色")[0]["count"], 1)
+
+    def test_visual_vector_matches_scalar(self):
+        import random
+        from src.web import visual, tool_library
+        rng = random.Random(16)
+        samples = [rng.randbytes(1728) for _ in range(40)]
+        pictures = [visual.features(Image.frombytes("RGB", (24,24), raw)) for raw in samples]
+        for focus in ("mix","color","style","layout"):
+            winners = visual.nearest(pictures, pictures[:16], focus)
+            expected = [max(pictures[:16], key=lambda p: visual.match(p, r, focus)) for r in pictures]
+            self.assertEqual(winners, expected)
+        rgb = (3, 176, 249)
+        result = tool_library.color_shares(samples, rgb, 95)
+        with patch.dict("sys.modules", {"numpy": None}):
+            self.assertEqual(result, tool_library.color_shares(samples, rgb, 95))
+            self.assertEqual(winners, visual.nearest(pictures, pictures[:16], "layout"))
+
+    def test_visual_library_examples_layout_and_daily_exhibits(self):
+        from src import importer
+        mids=[]
+        for index,color in enumerate(("#233aef","#273dee","#ef5a20","#e94412")):
+            im=Image.new("RGB",(120,90),color)
+            im.paste("white",(0,0,120,36) if index!=3 else (0,54,120,90))
+            b=io.BytesIO()
+            im.save(b,"PNG")
+            mid=self.media(f"visual-{index}",b.getvalue())
+            mids.append(mid)
+            importer.generate_thumbnail(paths.MEDIA_DIR/f"visual-{index}.png","image",mid)
+        tag=self.db.save_web_tag("海湾",aliases=["蓝港"])
+        self.db.add_tags_to_medias([mids[0]],[tag])
+        self.db.add_authors_to_medias(mids[1:3],[self.db.add_author("记录者")])
+        def find(files=(),**options):
+            result,tid=self.tool_request("visual",files,**options)
+            if not result["pages"]:return []
+            return self.request("/api/tools/page?id="+tid+"&page=0")[1]["items"]
+        rows=find(query="蓝港")
+        self.assertEqual([r["id"] for r in rows[:2]],mids[:2])
+        self.assertIn("样例",rows[1]["reason"])
+        self.assertEqual(find(query="lg")[0]["id"], mids[0])
+        self.assertEqual(find(query="haiwan")[0]["id"], mids[0])
+        self.assertEqual({r["id"] for r in find(query="暖色")},set(mids[2:]))
+        self.assertFalse(find(query="不存在的文字"))
+        self.assertEqual(find([mids[0]],focus="color")[0]["id"],mids[1])
+        self.assertEqual(find([mids[0]],focus="layout")[-1]["id"],mids[3])
+        self.assertTrue(find(exhibit="color"))
+        self.assertEqual({r["id"] for r in find(exhibit="season")},set(mids))
+        self.assertEqual({r["id"] for r in find(exhibit="author")},set(mids[1:3]))
+        self.assertEqual([r["id"] for r in find(exhibit="tag")],mids[:1])
+        self.tool_request("visual",fails=True)
+        self.tool_request("visual",query="x"*161,fails=True)
+        self.tool_request("visual",[mids[0]],exhibit="color",fails=True)
+
+    def test_shared_reading_and_video_marks(self):
+        from src import config_io
+        db=self.db
+        a,b=self.media("reading-a"),self.media("reading-b")
+        group=db.create_group("书",[a,b])
+        video=db.insert_media("film.webm","media/film.webm","短片","video",1024,320,200,duration=60)
+        route="/api/reading"
+        self.assertEqual(self.request(route,dict(id=a),{"X-Library-Token":""})[0],403)
+        self.assertEqual(self.request(route,dict(id=group,member=video,mode="double"))[0],400)
+        self.assertEqual(self.post(route,dict(id=group,member=b,mode="double"))["position"]["offset"],1)
+        db.set_group_items(group,[b,a])
+        self.assertEqual(self.request(route)[1]["position"]["offset"],0)
+        self.assertEqual(self.request(route,dict(id=video,seconds=99))[0],400)
+        self.assertEqual(self.post(route,dict(id=video,seconds=12.345))["position"]["seconds"],12.345)
+        self.assertIsNone(self.post(route,dict(clear=True))["position"])
+        route="/api/video-mark"
+        payload=dict(media_id=video,seconds=8.345,label="日落",notes="远景",favorite=True)
+        for forged in (dict(seconds=-1),dict(seconds=True),dict(media_id=a),dict(seconds=99),dict(label="x"*151)):
+            self.assertEqual(self.request(route,{**payload,**forged})[0],400)
+        marker=self.post(route,payload)["marks"][0]
+        self.assertEqual(self.request(route,payload)[0],400)
+        self.post(route,dict(payload,id=marker["id"],notes="全景"))
+        self.assertEqual(self.request("/api/organize?focus=marked")[1]["items"][0]["id"],video)
+        archive=db.prepare_archive(video)
+        db.delete_media(video)
+        db.restore_archive(archive)
+        self.assertEqual(db.video_marks(video)[0]["notes"],"全景")
+        package=paths.DATA_DIR/"marks-fixture.zip"
+        config_io.export_config(db,package,include_thumbs=False)
+        dest=Database(paths.DATA_DIR/"marks-target.db")
+        try:
+            config_io.import_config_merge(dest,package)
+            child=dest.get_media_by_rel_path("media/film.webm")["id"]
+            self.assertEqual(dest.video_marks(child)[0]["label"],"日落")
+        finally:dest.close()
+        mid=db.video_marks(video)[0]["id"]
+        self.assertEqual(self.post(route,dict(id=mid,media_id=video,delete=True))["marks"],[])
+
+    def test_organize_later_and_tool_origins(self):
+        from src import config_io
+        pic=io.BytesIO()
+        Image.new("RGB",(62,72),"#42b999").save(pic,"PNG")
+        a,b=[self.media(f"source-{n}",pic.getvalue()) for n in range(2)]
+        route="/api/organize"
+        self.assertEqual(self.request(route,dict(ids=[a],op="add"),{"X-Library-Token":""})[0],403)
+        self.assertEqual(self.request(route,dict(ids=[a,9999],op="add"))[0],400)
+        self.assertEqual(self.request(route)[1]["counts"]["later"],0)
+        self.post(route,dict(ids=[a,b],op="add"))
+        self.post(route,dict(ids=[b],op="done"))
+        self.assertEqual(self.request(route)[1]["items"][0]["id"],a)
+        self.assertEqual(self.request(route+"?focus=source")[1]["counts"]["source"],2)
+        _,tid=self.tool_request("collage",[a,b],layout="horizontal",edge=72)
+        result,tid=self.tool_request("crop",[dict(result=tid)],width=31,height=37)
+        self.assertEqual(result["steps"],["图片拼接","图片裁剪"])
+        self.assertNotIn("trace",self.task(tid))
+        uid=self.post("/api/upload/start",dict(from_tool=tid))["upload_id"]
+        payload=self.request(result["download"])[1]
+        self.assertEqual(self.request("/api/upload/file?id="+uid+"&name=derived.png",payload)[0],200)
+        self.post("/api/upload/preview",dict(upload_id=uid))
+        t=self.post("/api/editor/save",dict(upload_id=uid,items=[dict(file="derived.png",tags=[],authors=[])]))
+        task=self.task(t["task_id"])
+        self.assertEqual(task["status"],"completed",task)
+        derived=task["result"]["imported"][0]
+        history=self.request(f"/api/detail?id={derived}")[1]["history"]
+        self.assertEqual({row["id"] for row in history["sources"]},{a,b})
+        self.assertEqual(self.db.media_history(b)["copies"][0]["id"],derived)
+        self.assertEqual(self.request(route+"?focus=copies")[1]["counts"]["copies"],1)
+        archive=self.db.prepare_archive(a)
+        self.db.delete_media(a)
+        self.db.restore_archive(archive)
+        self.assertTrue(self.db.media_history(a)["later"])
+        self.assertEqual(len(self.db.media_history(derived)["sources"]),2)
+        package=paths.DATA_DIR/"history-fixture.zip"
+        config_io.export_config(self.db,package,include_thumbs=False)
+        dest=Database(paths.DATA_DIR/"history-other.db")
+        try:
+            dest.insert_media("other.png","media/other.png","其他","image",100,2,2)
+            config_io.import_config_merge(dest,package)
+            child=dest.get_media_by_rel_path(self.db.get_media(derived)["rel_path"])["id"]
+            self.assertEqual(len(dest.media_history(child)["sources"]),2)
+            self.assertEqual(dest.organize_page("later",0)["counts"]["later"],1)
+        finally:dest.close()
 
     def test_workshop_pagination_cancellation_and_paths(self):
         for index in range(42):
@@ -452,6 +782,126 @@ class WebTests(unittest.TestCase):
             open_directory.assert_called_once_with(directory.resolve())
             reveal.assert_not_called()
 
+    def test_combined_search_counts_pages_scopes_and_explicit_sort(self):
+        from src.searcher import SearchSpec
+        tag = self.db.save_web_tag("景物", aliases=["自然"])
+        mids = [self.media(f"work-{n:03}") for n in range(146)]
+        self.db.add_tags_to_medias(mids, [tag])
+        self.db.save_editor([dict(id=mids[0], alias="work"), dict(id=mids[1], notes="排除")])
+        spec = SearchSpec(keyword="work 自然 -排除")
+        for sort in ("newest", "name"):
+            for offset in (0, 60, 120, 360):
+                reference = self.db.web_media(spec, offset, 60, sort, search_metadata=True)
+                page, count = self.db.web_library_page(spec, offset, 60, sort)
+                roam = self.db.roam_page(SearchSpec(), spec, offset, sort, "", False, None)
+                self.assertEqual(count, 145)
+                self.assertEqual(roam["total"], count)
+                for actual in (page, roam["items"]):
+                    self.assertEqual([r["id"] for r in actual], [r["id"] for r in reference])
+                    self.assertTrue(all("hit_count" not in r for r in actual))
+        scope = SearchSpec(keyword="work-00")
+        narrow = self.db.roam_page(scope, spec, 0, "", "", False, None)
+        self.assertEqual(narrow["total"], 9)
+        self.assertEqual(narrow["items"][0]["id"], mids[0])
+        with patch.object(self.db, "_combined_page", side_effect=AssertionError("single term or timeline")):
+            self.assertEqual(self.db.web_library_page(SearchSpec(keyword="自然"),0,60,"newest")[1],146)
+            self.assertEqual(self.db.roam_page(SearchSpec(),spec,0,"newest","",True,None)["total"],145)
+
+    def test_tag_spelling_search_in_library_roam_and_picker(self):
+        from src.searcher import SearchSpec
+        db = self.db
+        names = ["博丽灵梦", "宝可梦", "look_outside", "white_background", "东方Project", "Sky Blue-Hair",
+                 "黑长直", "重庆", "音乐", "a_day_off", "BlueSkyClouds"]
+        mids = [self.media(f"f{i}") for i in range(len(names))]
+        tags = [db.save_web_tag(name) for name in names]
+        for mid, tid in zip(mids, tags):
+            db.add_tags_to_medias([mid], [tid])
+        db.save_web_tag(names[0], tags[0], aliases=["Hakurei Reimu", "乐园巫女"])
+        # The same words in a title or publisher must not acquire tag search keys.
+        db.save_editor([dict(id=mids[-1], alias="博丽灵梦")])
+        db.add_authors_to_medias([mids[-1]], [db.get_or_create_author("宝可梦")])
+
+        def search(keyword, **filters):
+            spec = dict(keyword=keyword, **filters)
+            status, result, _ = self.request("/api/media?" + urlencode({"spec": json.dumps(spec)}))
+            self.assertEqual(status, 200, result)
+            roam = db.roam_page(SearchSpec(), SearchSpec(**spec), 0, "newest", "", False, None)
+            self.assertEqual(result["total"], roam["total"])
+            self.assertEqual([(r["id"], r.get("search_match")) for r in result["items"]],
+                             [(r["id"], r.get("search_match")) for r in roam["items"]])
+            return result["items"]
+
+        for keyword, index in (("bllm", 0), ("Bll", 0), ("bolilingmeng", 0), ("BKM", 1),
+                               ("baokemeng", 1), ("wb", 3), ("dfp", 4), ("sbh", 5),
+                               ("hcz", 6), ("chongqing", 7), ("yinyue", 8), ("ado", 9), ("bsc", 10)):
+            with self.subTest(keyword=keyword):
+                rows = search(keyword)
+                self.assertEqual([r["id"] for r in rows], [mids[index]])
+                hit = rows[0]["search_match"]
+                self.assertEqual(hit["field"], "tag")
+                self.assertEqual(hit["before"] + hit["match"] + hit["after"], names[index])
+        # Keep literal substrings like the "lo" in Clouds alongside word initials.
+        self.assertCountEqual([r["id"] for r in search("lo")], [mids[2], mids[10]])
+        self.assertIn(mids[8], [r["id"] for r in search("yy")])
+        for keyword, name in (("HR", "Hakurei Reimu"), ("lywn", "乐园巫女")):
+            hit = search(keyword)[0]["search_match"]
+            self.assertEqual((hit["field"], hit["match"]), ("tag_alias", name))
+        self.assertFalse(search("bllm", exclude_tag_ids=[tags[0]]))
+        self.assertFalse(search("bl%m"))
+        self.assertFalse(search("w_b"))
+        self.assertFalse(search("bllm -hr"))
+        self.assertFalse(search("bllmhr"))
+        self.assertEqual([x["id"] for x in search("bllm hr")], [mids[0]])
+        # A literal spelling remains a separate label and keeps exact-match priority.
+        literal = db.save_web_tag("bllm")
+        self.assertNotEqual(literal, tags[0])
+        db.add_tags_to_medias([mids[2]], [literal])
+        self.assertEqual([x["id"] for x in search("bllm")], [mids[2], mids[0]])
+        db.save_web_tag("改名", literal)
+        self.assertEqual([x["id"] for x in search("bllm")], [mids[0]])
+        db.add_tags_to_medias([mids[0]], [db.add_tag("bllm_example")])
+        self.assertEqual(search("bllm")[0]["search_match"]["match"], "bllm")
+        group = db.create_group("group", mids[:2])
+        self.assertEqual([x["id"] for x in search("bllm bkm")], [group])
+        self.assertFalse(search("bllm -bkm"))
+        self.assertEqual([r["id"] for r in db.tool_picker(["image"], "bkm", 0)["items"]], [mids[1]])
+
+    def test_word_search_unifies_tags_authors_exclusions_and_exact_order(self):
+        from src.searcher import SearchSpec
+        tag = self.db.save_web_tag("海边", aliases=["seaside", "shore_line"])
+        artist = self.db.get_or_create_author("Frame Studio")
+        self.db.save_author_editor(dict(id=artist, name="Frame Studio", aliases=["西岸画室"],
+                                        introduction="", links=[], platforms=[]))
+        mid = self.media("bright")
+        other = self.media("subseasides")
+        self.db.add_tags_to_medias([mid], [tag])
+        self.db.add_authors_to_medias([mid], [artist])
+        self.db.save_editor([{"id":mid, "notes":"夏日 帆船"}, {"id":other, "notes":"夜景"}])
+
+        def search(keyword):
+            spec = SearchSpec(keyword=keyword)
+            library, total = self.db.web_library_page(spec, 0, 60, "newest")
+            roam = self.db.roam_page(SearchSpec(), spec, 0, "newest", "", False, None)
+            self.assertEqual(total, roam["total"])
+            self.assertEqual([(r["id"], r["search_match"]) for r in library],
+                             [(r["id"], r.get("search_match")) for r in roam["items"]])
+            return library
+
+        self.assertEqual([x["id"] for x in search("seaside")], [mid, other])
+        for keyword, field in [('seaside 西岸 -夜景', 'tag_alias'), ('Frame 海边', 'author'),
+                               ('西岸 帆船', 'author_alias'), ('海边 -夜景', 'tag')]:
+            rows = search(keyword)
+            self.assertEqual([(r["id"], r["search_match"]["field"]) for r in rows], [(mid, field)])
+        self.assertFalse(search('shore%line'))
+        self.assertFalse(search('"海边 帆船"'))
+        self.assertEqual([r["id"] for r in search('-西岸')], [other])
+        self.assertEqual(search('"Frame Studio" -subseasides')[0]["id"], mid)
+        group = self.db.create_group("travel", [mid, other])
+        self.assertEqual(search("travel seaside")[0]["id"], group)
+        self.assertFalse(search("travel -夜景"))
+        self.assertFalse(search("seaside -西岸"))
+        self.assertFalse(search("-夜景"))
+
     def test_media_content_search_matches_metadata_and_folded_members(self):
         photo = self.media("coast")
         first = self.media("page-one")
@@ -584,6 +1034,70 @@ class WebTests(unittest.TestCase):
         saved = self.post("/api/settings", {"roam_trigger": "hover", "roam_animation": True})
         self.assertEqual(saved["roam_trigger"], "hover")
         self.assertTrue(saved["roam_animation"])
+
+    def test_roam_discovery_coverage_preferences_and_visibility(self):
+        route = "/api/roam/discover"
+        def batch(mode, **options):
+            return [r["id"] for r in self.post(route, dict(mode=mode, seed=13, **options))["items"]]
+
+        ids = [self.db.insert_media(f"harbour{x}.png", f"media/harbour{x}.png", f"harbour{x}.png",
+                                    "image", imported_at=f"201{x//120}-{x//10%12+1:02}-05T10:12:00")
+               for x in range(240)]
+        old = self.service.roam_overview(13, [], True)["older"]
+        self.assertEqual(len({r["imported_at"][:7] for r in old}), 5)
+        self.assertTrue(any(r["id"] not in ids[:160] for seed in range(1, 8)
+                            for r in self.service.roam_overview(seed, [], True)["older"]))
+        first = batch("time")
+        self.assertEqual(len({ids.index(mid)//10 for mid in first}), 12)
+        self.assertFalse(set(first).intersection(batch("time", previous=first)))
+        recent = ids[:20]
+        self.assertFalse(set(recent).intersection(batch("forgotten", history=recent)))
+        self.db.set_missing(ids[-1:])
+        self.db.create_group("empty", [])
+        self.db.add_tags_to_medias(ids[:3], [self.db.get_or_create_tag("seafarer")])
+        for n in (0,3):
+            self.db.update_media_meta(ids[n], 80, 120, None, f"{n:016x}")
+        self.assertEqual(set(batch("similar", anchor=ids[0])), set(ids[1:4]))
+        self.assertEqual(set(batch("random", filters={"keyword":"seafarer"})),set(ids[:3]))
+        self.assertNotIn(ids[-1], batch("random", scope={"keyword":"harbour239"}))
+        self.assertFalse(batch("random", filters={"media_type":"group"}))
+        self.assertTrue(set(batch("surprise", history=ids[:1])).isdisjoint(ids[:3]))
+        self.assertTrue(set(batch("mix", history=ids[:1], explore=0)).intersection(ids[:3]))
+        with patch.object(self.db,"now_iso",return_value="2026-05-07T01:00:00"):
+            today = self.db.insert_media("may.png","media/may.png","may.png","image",imported_at="2020-05-07")
+            anniversary=batch("anniversary")
+            self.assertEqual(anniversary[0],today)
+            self.assertTrue(all(self.db.get_media(mid)["imported_at"][5:7]=="05" for mid in anniversary))
+        for invalid in ({"mode":"unknown"},{"mode":"similar"},{"history":[False]},{"history":ids*2},
+                        {"previous":[-1]}, {"explore":101}, {"anchor":2**63,"mode":"similar"}):
+            self.assertEqual(self.request(route,invalid)[0],400)
+
+    def test_roam_long_history_preserves_first_positions_and_limits(self):
+        records = [self.media(f"roam-index-{n}") for n in range(380)]
+        self.db.add_tags_to_medias(records[:320], [self.db.get_or_create_tag("航海")])
+        self.db.add_authors_to_medias(records[::2], [self.db.add_author("海员")])
+        def picks(mode, **kwargs):
+            result = self.post("/api/roam/discover", dict(mode=mode, seed=173, **kwargs))["items"]
+            self.assertEqual(len({r["id"] for r in result}), min(12, len(result)))
+            self.assertTrue(result)
+            return result
+        recent = records[:300]
+        previous = records[300:360]
+        for mode in ("forgotten", "surprise", "mix", "time"):
+            options = dict(history=recent, previous=previous)
+            rows = picks(mode, **options)
+            self.assertEqual(len(rows), 12)
+            self.assertEqual(rows, picks(mode, **options))
+            self.assertTrue(set(previous).isdisjoint(r["id"] for r in rows))
+            if mode == "forgotten":
+                self.assertTrue(set(recent).isdisjoint(r["id"] for r in rows))
+            if mode in ("mix", "surprise"):
+                for row in rows:
+                    idx = records.index(row["id"])
+                    self.assertEqual(row["affinity"], int(idx < 320) + 2 * int(idx % 2 == 0))
+        self.db.add_tags_to_medias(records[:4], [self.db.get_or_create_tag("小组")])
+        order = picks("forgotten", history=[records[0], *records[1:4], records[0]], filters={"keyword":"小组"})
+        self.assertEqual([r["id"] for r in order], records[:4][::-1])
 
     def test_roam_recommendations_are_bounded_distinct_and_explained(self):
         recent = self.media("favorite")
@@ -1086,7 +1600,9 @@ class WebTests(unittest.TestCase):
         route = "/api/upload/file?" + urlencode({"id": uid, "name": "retry.png"})
         buffer = io.BytesIO()
         Image.new("RGB", (10, 10), "red").save(buffer, "PNG")
-        self.assertEqual(self.request(route, buffer.getvalue())[0], 200)
+        received = "2021-05-20T13:14:15.016"
+        with patch("src.web.import_drafts.receipt_time", return_value=received):
+            self.assertEqual(self.request(route, buffer.getvalue())[0], 200)
         with patch("src.importer._import_one", side_effect=OSError("temporary failure")):
             tid = self.post("/api/import", {"upload_id": uid})["task_id"]
             self.assertTrue(self.task(tid)["retryable"])
@@ -1094,6 +1610,7 @@ class WebTests(unittest.TestCase):
         result = self.task(retried)
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual(len(result["result"]["imported"]), 1)
+        self.assertEqual(self.db.get_media(result["result"]["imported"][0])["imported_at"], received)
         self.assertFalse(result["retryable"])
 
     def test_rename_and_cover(self):

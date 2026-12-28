@@ -1,4 +1,5 @@
 import {categoryMark} from '/media-meta.js';
+import {foldTagQuery, searchTags} from '/tag-search.js';
 import {categoryInput, setOptionSource} from '/controls.js';
 
 const actions = {add:'添加标签', remove:'移除标记', alias:'保留已有名称', primary:'保留建议名称', move:'调整分类'};
@@ -22,12 +23,12 @@ function describe(suggestion) {
     suggestion.action==='primary' && '「'+suggestion.target+'」统一为「'+suggestion.name+'」（全库）', suggestion.reason].filter(Boolean).join(' · ');
 }
 
-export function reviewChips(entry, colors, esc, hint) {
+export function reviewChips(entry, colors, esc, hint, declined=[]) {
   const chips=entry.suggestions.map((s,i)=>{
     const category=categoryFor(s);
     const prefix={remove:'移除',alias:'别名',primary:'主名称',move:'调分类'}[s.action]||'';
     return '<button type="button" class="tag-chip ai-proposal" data-proposal="'+i+'" title="'+esc(describe(s))+'">'+
-      categoryMark(category,colors.get(category),esc)+(prefix?'<small>'+prefix+'</small> ':'')+esc(s.name)+'</button>';
+      categoryMark(category,colors.get(category),esc)+(prefix?'<small>'+prefix+'</small> ':'')+esc(s.name)+(declined.some(r=>r.when===s.action&&r.value===s.name)?' <small>曾多次拒绝</small>':'')+'</button>';
   }).join('');
   return '<div class="ai-pick-heading"><span aria-live="polite" class="ai-pick-count"></span>'+
     hint('选择建议','aiTagging','单击选中一项，Ctrl 单击增减选中项，Shift 单击选择一段。接受、编辑和拒绝作用于这件作品中选中的建议。')+'</div>'+
@@ -158,8 +159,7 @@ export function editSuggestions(entry, {esc,modal,closeModal,hint,tags,categorie
     if (!select) return;
     if (existing.includes(s.matchedTag)) select.add(option(s.matchedTag));
     setOptionSource(select,(query,selected)=>{
-      const q=query.trim().toLowerCase();
-      const matches=q?existing.filter(t=>[t.name,...(t.aliases||[])].some(n=>n.toLowerCase().includes(q))):existing;
+      const matches=searchTags(existing,foldTagQuery(query));
       return {count:matches.length,optionAt:i=>option(matches[i]),selectedIndex:matches.findIndex(t=>t.key===selected)};
     });
     const refresh=()=>{

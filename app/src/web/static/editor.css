@@ -226,6 +226,12 @@ body:is([data-page=edit],[data-page=batch-ai])>.workspace{margin-left:0}
 .import-batch-ai{display:flex;flex-direction:column;gap:6px;max-height:max(196px,40vh);overflow:auto}
 .import-batch-ai>:not(.import-batch-options){flex:none}
 .import-batch-options{min-height:40px;overflow:auto;overscroll-behavior:contain}
+.batch-limits{font-size:.85rem}
+.batch-limits summary{cursor:pointer;font-weight:600}
+.batch-limits label{display:flex;align-items:center;justify-content:space-between;margin:5px 0;gap:3px}
+.batch-limits input{min-width:0;width:4.6em;padding:4px}
+.batch-limits>.button{width:100%}
+.batch-estimate:empty{display:none}
 .import-batch-ai small{white-space:pre-wrap;overflow-wrap:anywhere}
 .import-batch-ai [aria-pressed=true]{background:var(--accent);color:var(--surface)}
 .import-batch-ai .button,.batch-progress{white-space:normal;overflow-wrap:anywhere}
@@ -275,3 +281,24 @@ body[data-page=edit]:has(#editor-page .import-preview-header) #import{display:in
 #editor-page[data-page-below]::after{content:"";pointer-events:none;inset-inline:0;height:8px}
 #editor-page[data-heading-pinned] .editor-heading::after{position:absolute;top:100%;background:linear-gradient(var(--bg),transparent)}
 #editor-page[data-page-below]::after{position:fixed;bottom:0;z-index:4;background:linear-gradient(transparent,var(--bg))}
+
+.quick-tag-heading,.quick-tags header,.quick-tags footer,.quick-tags [role=option]{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.quick-tag-heading h3,.quick-tags h2{margin:0}
+.quick-tag-heading .button,.quick-tags .button{min-height:32px;padding:5px 10px}
+.quick-tags{width:min(510px,calc(100vw - 24px));max-height:88dvh;padding:16px;border-radius:12px;overscroll-behavior:contain}
+.quick-tags[open]{display:flex;flex-direction:column;gap:12px}
+.quick-tags h2{font-size:17px}
+.quick-tags input{width:100%;flex:none}
+.quick-tags [role=listbox]{max-height:min(360px,48dvh);min-height:0;overflow:auto;overscroll-behavior:contain}
+.quick-tags [role=option]{padding:10px 12px;min-height:44px;cursor:pointer;border:1px solid transparent;border-radius:6px;overflow-wrap:anywhere}
+.quick-tags [role=option]:hover{background:var(--hover)}
+.quick-tags [role=option][aria-selected=true]{border-color:var(--accent);background:var(--accent-soft)}
+.quick-tags small,.quick-tag-action{font-size:12px;color:var(--muted)}
+.quick-tag-action{flex:none}
+.quick-tag-action.attached{color:var(--accent);font-weight:600}
+.quick-tags footer{font-size:12px;flex-wrap:wrap;overflow-wrap:anywhere}
+.quick-tags [role=listbox] .button{width:100%}
+html:has(.quick-tags[open]){overflow:hidden}
+.android .quick-tags footer small{display:none}
+.import-batch-ai .ai-usage{margin:0;overflow-wrap:anywhere}
+.import-batch-ai .ai-usage summary{cursor:pointer;font-weight:600}

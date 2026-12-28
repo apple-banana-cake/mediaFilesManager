@@ -334,6 +334,8 @@ def request(p, path, body=None):
     activity = p.get("activity") if body is not None and p.get("stream_supported", True) else None
     if activity and hints and hints.has(stream_key):
         activity = None
+    if p.get("tag_organization") and p.get("activity") and body is not None:
+        p["activity"]("connection", {"format": fmt, "effort": p.get("effort"), "stream": bool(activity)})
     if activity:
         if fmt == "gemini":
             path = path.removesuffix(":generateContent") + ":streamGenerateContent?alt=sse"
@@ -353,12 +355,17 @@ def request(p, path, body=None):
             headers["Authorization"] = "Bearer " + p["key"]
     data = None if body is None else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
     req = Request(p["base"] + "/" + path, data=data, headers=headers)
+    if p.get("before_send"):
+        p["before_send"]()
     try:
-        full_review = p.get("tag_organization", False) and body is not None
+        full_review = (p.get("tag_organization") or p.get("batch_tagging")) and body is not None
         max_bytes = 16 * 1024 * 1024 if full_review else 2_000_000
         with build_opener(NoRedirect()).open(req, timeout=600 if full_review else 60) as response:
-            if activity and response.headers.get_content_type() in ("text/event-stream","application/x-ndjson","application/ndjson"):
-                return ai_stream.read_reply(response,fmt,activity,max_bytes,p.get("token_counts"))
+            streaming = activity and response.headers.get_content_type() in ("text/event-stream","application/x-ndjson","application/ndjson")
+            if activity and p.get("tag_organization"):
+                activity("transport", "stream" if streaming else "json")
+            if streaming:
+                return ai_stream.read_reply(response,fmt,activity,max_bytes,p.get("token_counts"),secret=p.get("key"))
             raw = response.read(max_bytes + 1)
         if len(raw) > max_bytes:
             raise ValueError("API 回复过大")
@@ -390,6 +397,12 @@ def request(p, path, body=None):
         detail_text = detail_text or str(exc.reason)
         if p.get("key"):
             detail_text = detail_text.replace(p["key"], "[redacted]")
+        if p.get("batch_tagging") and (exc.code == 413 or (exc.code in (400, 422) and re.search(
+                r"context_length_exceeded|maximum context length|too many images|image limit exceeded|"
+                r"request (?:body |entity )?too large|prompt is too long|input is too long|"
+                r"(?:上下文长度|图片数量|输入长度)(?:已)?超(?:出|过)(?:限制|上限)",
+                detail.decode("utf-8", "replace"), re.I))):
+            raise AIConnectionError("服务报告输入容量超限，请减少每轮图片或文字。", 413) from None
         if stream_rejected:
             activity("status","服务未提供流式输出，正在等待完整回复")
             result = request(dict(p,stream_supported=False),original_path,original_body)
@@ -555,61 +568,65 @@ def shared_input(profile, prefix, options):
     return prefix
 
 
-def generate(p, prompt, jpeg=None, *, on_fallback=None, prefix=None):
+def generate(p, prompt, jpeg=None, *, on_fallback=None, prefix=None, turns=None):
     model, fmt = p["model"], p["format"]
     hints = p.get("protocol_hints")
     chat_key = (Connections.test_key(p), "chat")
     if fmt == "responses" and hints and hints.has(chat_key):
         try:
-            return generate(dict(p, format="chat", remembered_chat=True),prompt,jpeg,prefix=prefix)
+            return generate(dict(p, format="chat", remembered_chat=True),prompt,jpeg,prefix=prefix,turns=turns)
         except RememberedChatUnavailable:
             hints.forget(chat_key)
     if not model:
         raise ValueError("连接尚未取得可用模型，请重新获取模型目录")
-    image = base64.b64encode(jpeg).decode("ascii") if jpeg else None
-    url = "data:image/jpeg;base64," + image if image else None
     options = ai_reasoning.request_fields(p)
+    messages = []
     if prefix and fmt in ("chat", "responses"):
-        prefix_content = shared_input(p, prefix, options)
+        messages.append(dict(role="user", content=shared_input(p, prefix, options)))
     try:
+        for index, (text, preview) in enumerate(turns or [(prompt, jpeg)]):
+            image = base64.b64encode(preview).decode("ascii") if preview else None
+            if fmt in ("chat", "responses"):
+                parts = [{"type":"input_text" if fmt=="responses" else "text", "text":text}]
+                if image:
+                    url = "data:image/jpeg;base64," + image
+                    parts.append({"type":"input_image","image_url":url} if fmt=="responses"
+                                 else {"type":"image_url","image_url":{"url":url}})
+                messages.append(dict(role="user",content=parts))
+            elif fmt == "anthropic":
+                parts = [{"type":"text","text":text}]
+                if image:
+                    parts.insert(0, {"type":"image","source":dict(type="base64",media_type="image/jpeg",data=image)})
+                if prefix and not index:
+                    shared = dict(type="text", text=prefix)
+                    marker_key = (Connections.test_key(p), "no_cache_control")
+                    if not hints or not hints.has(marker_key):
+                        shared["cache_control"] = {"type": "ephemeral"}
+                    parts.insert(0, shared)
+                messages.append(dict(role="user",content=parts))
+            elif fmt == "gemini":
+                parts = [{"text":text}]
+                if prefix and not index:
+                    parts.insert(0, {"text":prefix})
+                if image:
+                    parts.append({"inlineData":{"mimeType":"image/jpeg","data":image}})
+                messages.append(dict(role="user",parts=parts))
+            else:
+                message = dict(role="user",content=(prefix + "\n" if prefix and not index else "") + text)
+                if image:
+                    message["images"] = [image]
+                messages.append(message)
         if fmt == "chat":
-            parts = [{"type":"text","text":prompt}]
-            if image:
-                parts.append({"type":"image_url","image_url":{"url":url}})
-            path, body = "chat/completions", dict(model=model,messages=[dict(role="user",content=parts)],**options)
-            if prefix:
-                body["messages"].insert(0, dict(role="user", content=prefix_content))
+            path, body = "chat/completions", dict(model=model,messages=messages,**options)
         elif fmt == "responses":
-            parts = [{"type":"input_text","text":prompt}]
-            if image:
-                parts.append({"type":"input_image","image_url":url})
-            path, body = "responses", dict(model=model,input=[dict(role="user",content=parts)],store=False,**options)
-            if prefix:
-                body["input"].insert(0, dict(role="user", content=prefix_content))
+            path, body = "responses", dict(model=model,input=messages,store=False,**options)
         elif fmt == "anthropic":
-            parts = [{"type":"text","text":prompt}]
-            if image:
-                parts.insert(0, {"type":"image","source":dict(type="base64",media_type="image/jpeg",data=image)})
-            if prefix:
-                shared = dict(type="text", text=prefix)
-                marker_key = (Connections.test_key(p), "no_cache_control")
-                if not hints or not hints.has(marker_key):
-                    shared["cache_control"] = {"type": "ephemeral"}
-                parts.insert(0, shared)
-            path, body = "messages", dict(model=model,max_tokens=p.get("max_output_tokens",2048),messages=[dict(role="user",content=parts)],**options)
+            path, body = "messages", dict(model=model,max_tokens=p.get("max_output_tokens",2048),messages=messages,**options)
         elif fmt == "gemini":
-            parts = [{"text":prompt}]
-            if prefix:
-                parts.insert(0, {"text":prefix})
-            if image:
-                parts.append({"inlineData":{"mimeType":"image/jpeg","data":image}})
             path = "models/" + quote(model.removeprefix("models/"), safe="") + ":generateContent"
-            body = {"contents":[{"role":"user","parts":parts}],**options}
+            body = {"contents":messages,**options}
         else:
-            message = dict(role="user",content=(prefix + "\n" if prefix else "") + prompt)
-            if image:
-                message["images"] = [image]
-            path, body = "chat", dict(model=model,messages=[message],stream=False,**options)
+            path, body = "chat", dict(model=model,messages=messages,stream=False,**options)
         try:
             data = request(p,path,body)
         except CacheControlUnavailable:
@@ -623,7 +640,7 @@ def generate(p, prompt, jpeg=None, *, on_fallback=None, prefix=None):
             if on_fallback:
                 on_fallback(unsupported.status)
             try:
-                answer = generate(dict(p,format="chat"),prompt,jpeg,prefix=prefix)
+                answer = generate(dict(p,format="chat"),prompt,jpeg,prefix=prefix,turns=turns)
                 if hints:
                     hints.remember(chat_key)
                 return answer
@@ -633,8 +650,13 @@ def generate(p, prompt, jpeg=None, *, on_fallback=None, prefix=None):
             return data
         if "token_counts" in p:
             p["token_counts"].update(ai_cache.token_usage(fmt, data))
+        activity = None
+        if p.get("activity"):
+            if p.get("tag_organization"):
+                p["activity"]("status", "已收到服务的完整回复")
+            activity = ai_stream.final_activity(fmt, data, p["activity"], p.get("key"))
         if fmt=="chat":
-            answer = data["choices"][0]["message"]["content"]
+            answer = ai_stream.chat_content(data["choices"][0]["message"])
             truncated = data["choices"][0].get("finish_reason")=="length"
         elif fmt=="responses":
             answer = ai_stream.response_text(data)
@@ -643,19 +665,25 @@ def generate(p, prompt, jpeg=None, *, on_fallback=None, prefix=None):
             answer = "".join(c["text"] for c in data["content"] if c["type"]=="text")
             truncated = data.get("stop_reason")=="max_tokens"
         elif fmt=="gemini":
-            answer = "".join(v.get("text","") for v in data["candidates"][0]["content"]["parts"] if not v.get("thought"))
+            answer = "".join(v.get("text","") for v in data["candidates"][0].get("content",{}).get("parts",[]) if not v.get("thought"))
             truncated = data["candidates"][0].get("finishReason")=="MAX_TOKENS"
         else:
-            answer = data["message"]["content"]
+            answer = data["message"].get("content")
             truncated = data.get("done_reason")=="length"
-        if p.get("activity") and isinstance(answer,str):
-            ai_stream.final_activity(fmt,data,p["activity"])
-            p["activity"]("output",answer)
+        if activity and isinstance(answer,str):
+            if fmt in ("chat", "ollama"):
+                answer = ai_stream.ChatText(activity).feed(answer, end=True)
+            if answer:
+                p["activity"]("output",answer)
         if truncated:
             raise ValueError(ai_stream.OUTPUT_LIMIT)
+        if fmt=="chat" and data["choices"][0].get("finish_reason") in ai_stream.STOP_ERRORS:
+            raise ValueError(ai_stream.STOP_ERRORS[data["choices"][0]["finish_reason"]])
         if fmt=="responses" and data.get("status")=="incomplete":
             raise ValueError(ai_stream.INCOMPLETE_REPLY)
         if not isinstance(answer, str) or not answer.strip():
+            if activity and activity.calls:
+                raise ValueError(ai_stream.TOOLS_ONLY)
             raise ValueError("所选模型返回空内容，请检查模型能力")
         return answer.strip()
     except (KeyError, TypeError, IndexError, AttributeError) as exc:
@@ -721,6 +749,10 @@ def tagging_input(metadata, *, prompts=DEFAULT_PROMPTS, compact=True):
 def suggestion_reply(p, prefix, work, jpeg, on_fallback, *, organization=False):
     payload = json.dumps(work, ensure_ascii=False, separators=(",", ":"))
     answer = generate(p, "Input data:\n" + payload, jpeg, prefix=prefix, on_fallback=on_fallback)
+    return parse_suggestions(answer, organization=organization)
+
+
+def parse_suggestions(answer, *, organization=False):
     answer = re.sub(r"^" + chr(96)*3 + r"(?:json)?\s*|\s*" + chr(96)*3 + r"$", "", answer, flags=re.I)
     try:
         reply = json.loads(answer)
@@ -739,10 +771,11 @@ def suggestion_reply(p, prefix, work, jpeg, on_fallback, *, organization=False):
         raise ValueError("模型未返回有效的标签建议，可重试或更换模型") from exc
 
 
-def suggestion_items(p, metadata, jpeg, on_fallback, audit):
+def suggestion_items(p, metadata, jpeg, on_fallback, audit, reply=None):
     compact = p.get("compact", True)
     prefix, work, rows = tagging_input(metadata, prompts=p.get("prompts", DEFAULT_PROMPTS), compact=compact)
-    reply = suggestion_reply(p, prefix, work, jpeg, on_fallback)
+    if reply is None:
+        reply = suggestion_reply(p, prefix, work, jpeg, on_fallback)
     by_number = {number:name for number,name,_ in rows}
 
     current = set(metadata["current"])
@@ -839,7 +872,7 @@ def category_spelling(category, categories):
     return categories.get(category.casefold(), categories.get(CATEGORIES.get(category.casefold()), category))
 
 
-def suggest(p, metadata, jpeg, *, on_fallback=None, audit=None):
+def suggest(p, metadata, jpeg, *, on_fallback=None, audit=None, reply=None):
     if audit is None:
         audit = {}
     audit.update(invalid=0, uncertain=set(), conflicts=set())
@@ -859,7 +892,7 @@ def suggest(p, metadata, jpeg, *, on_fallback=None, audit=None):
         if key:
             spellings[key] = name if key not in spellings else None
     tags_only = metadata.get("mode") == "tags_only"
-    for item in suggestion_items(p, metadata, None if tags_only else jpeg, on_fallback, audit):
+    for item in suggestion_items(p, metadata, None if tags_only else jpeg, on_fallback, audit, reply):
         action, name = item.get("action"), item.get("name")
         if tags_only and action != "move":
             continue

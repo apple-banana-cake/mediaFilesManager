@@ -1,5 +1,6 @@
 // Shared, themed controls. The original select remains the form's data source.
 import {applyCategoryColor} from '/media-meta.js';
+import {foldTagQuery, tagFilterFor, tagNameRank} from '/tag-search.js';
 const instances = new WeakMap();
 const optionSources = new WeakMap();
 const popupMaxHeight = 320;
@@ -349,8 +350,11 @@ function enhance(select) {
       optionAt = result.optionAt;
       if (opening) active = result.selectedIndex;
     } else {
-      const query = keyword.toLocaleLowerCase();
-      const options = [...select.options].filter(o => !o.disabled && (!query || o.text.toLocaleLowerCase().includes(query)));
+      const matchTag = tagFilterFor(select);
+      const query = matchTag ? foldTagQuery(keyword) : keyword.toLocaleLowerCase();
+      let options = [...select.options].filter(o => !o.disabled);
+      if (query) options = matchTag ? matchTag(options, query) :
+        options.filter(o => o.text.toLocaleLowerCase().includes(query));
       optionCount = options.length;
       optionAt = index => options[index];
       if (opening) active = options.findIndex(option => option.selected);
@@ -473,11 +477,12 @@ function enhance(select) {
       }
       panel.append(head);
     }
-    if (scrollable || select.options.length > 8 || select.multiple) {
+    const tagSearch = tagFilterFor(select);
+    if (scrollable || select.options.length > 8 || select.multiple || tagSearch) {
       const search = document.createElement("input");
       search.type = "search";
       search.autocomplete = "off";
-      search.placeholder = select.dataset.searchPlaceholder || "输入查找";
+      search.placeholder = select.dataset.searchPlaceholder || (tagSearch ? "名称、拼音或首字母" : "输入查找");
       search.setAttribute("aria-label", select.dataset.searchPlaceholder || `查找${label}`);
       search.setAttribute("role", "combobox");
       search.setAttribute("aria-expanded", "true");
@@ -529,7 +534,7 @@ function enhance(select) {
       active = event.key === "Home" ? 0 : event.key === "End" ? Math.max(0, optionCount - 1) : Math.max(0, Math.min(optionCount - 1, active + (event.key === "ArrowDown" ? 1 : -1)));
       highlight();
     } else if (event.key.length === 1 && event.target === trigger && !event.ctrlKey && !event.metaKey) {
-      if (optionSources.has(select)) {
+      if (optionSources.has(select) || tagFilterFor(select)) {
         event.preventDefault();
         open();
         const search = panel.querySelector("input");
@@ -601,9 +606,9 @@ export function categoryInput(input, categories) {
   }
   function draw() {
     close(); active = 0;
-    const keyword = input.value.trim();
+    const keyword = input.value.trim(), query = foldTagQuery(keyword);
     const current = available();
-    choices = current.filter(c => c.name.toLocaleLowerCase().includes(keyword.toLocaleLowerCase())).slice(0, 50).map(c => c.name);
+    choices = current.filter(c => tagNameRank(c.name, query)).slice(0, 50).map(c => c.name);
     if (keyword && !current.some(c => c.name === keyword)) choices.push(keyword);
     if (!choices.length) return;
     panel = document.createElement("div"); panel.id = listId; panel.className = "select-popup category-popup";

@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/roam-home.css">
   <link rel="stylesheet" href="/source-search.css">
   <link rel="stylesheet" href="/tools.css">
+  <link rel="stylesheet" href="/board.css">
   <link rel="stylesheet" href="/workshop.css">
   <script defer src="/shortcut-keys.js"></script>
   <script defer src="/scrollbars.js"></script>
@@ -58,11 +59,11 @@
           <button type="button" class="button" data-action="roam-read-current" data-browse-only hidden>一件件看</button>
         </nav>
         <div class="search-row">
-          <div class="search-box"><span id="search-icon"></span><input id="search" type="search" autocomplete="off" spellcheck="false" placeholder="搜索名称、简介、备注或来源" aria-label="搜索媒体名称、简介、备注或来源链接"><kbd>Ctrl F</kbd></div>
+          <div class="search-box"><span id="search-icon"></span><input id="search" type="search" autocomplete="off" spellcheck="false" placeholder="搜索名称、标签、发布者、备注或来源" aria-label="搜索作品、标签、发布者、简介、备注或来源链接"><kbd>Ctrl F</kbd></div>
           <button id="filters-toggle" class="button" aria-expanded="false" aria-controls="filters" aria-label="筛选条件"><span>筛选</span><span id="filter-count"></span></button>
           <button id="clear-filters" class="button subtle">重置</button>
           <div class="view-options">
-            <select id="sort" aria-label="排序方式"><option value="newest">最近导入</option><option value="oldest">最早导入</option><option value="name">名称 A—Z</option><option value="size">文件从大到小</option></select>
+            <select id="sort" aria-label="排序方式"><option value="newest">最近接收</option><option value="oldest">最早接收</option><option value="name">名称 A—Z</option><option value="size">文件从大到小</option></select>
             <div class="view-switch">
               <button id="grid-view" class="icon-button active" aria-label="网格视图" title="网格视图" aria-pressed="true"></button>
               <button id="list-view" class="icon-button" aria-label="列表视图" title="列表视图" aria-pressed="false"></button>
@@ -90,7 +91,7 @@
     </main>
   </div>
   <div id="capture-banner" class="capture-banner" hidden role="status"></div>
-  <div id="selection-bar" class="selection-bar" hidden><span id="selection-count"></span><button class="button" data-action="roam-selected">浏览所选</button><button id="batch-ai" class="button">AI 打标</button><button id="batch-edit" class="button primary">整理所选</button><button id="group-selected" class="button">新建组</button><button id="add-to-group" class="button">加入组</button><button id="favorite-selected" class="button">收藏</button><button id="remove-selected" class="button danger-text">移除</button><button id="clear-selection" class="icon-button" title="取消选择" aria-label="取消选择">×</button></div>
+  <div id="selection-bar" class="selection-bar" hidden><span id="selection-count"></span><button class="button" data-action="roam-selected">浏览所选</button><button class="button" data-action="selection-tools">用工具处理</button><button class="button" data-action="board-selected">放到灵感板</button><button class="button" data-action="later-selected">稍后整理</button><button id="batch-ai" class="button">AI 打标</button><button id="batch-edit" class="button primary">整理所选</button><button id="group-selected" class="button">新建组</button><button id="add-to-group" class="button">加入组</button><button id="favorite-selected" class="button">收藏</button><button id="remove-selected" class="button danger-text">移除</button><button id="clear-selection" class="icon-button" title="取消选择" aria-label="取消选择">×</button></div>
   <dialog id="roam-reader" aria-labelledby="roam-reader-title">
     <header class="roam-reader-header">
       <h2 class="roam-reader-title" id="roam-reader-title">一件件看</h2>

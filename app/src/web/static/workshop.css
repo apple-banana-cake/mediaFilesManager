@@ -32,6 +32,19 @@ body[data-workshop] #import {display:none}
 .workshop {display:grid;gap:16px;grid-template-columns:minmax(0,1fr);font-size:13px;line-height:1.6}
 .workshop p,.work-choices span,.workshop small,.workshop dt {color:var(--muted);overflow-wrap:anywhere}
 .workshop p {margin:4px 0 0}
+.tool-flow-list {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:9px;margin-top:14px}
+.tool-flow-list .button {display:flex;align-items:flex-start;justify-content:flex-start;gap:10px;white-space:normal;text-align:left;padding:14px}
+.tool-flow-list svg {width:18px;height:18px;flex:none;color:var(--accent)}
+.tool-flow-list small {display:block;font-size:12px;line-height:1.55;color:var(--muted);margin-top:4px;font-weight:400}
+.work-presets {margin:14px 0 0}
+.work-presets summary {cursor:pointer;color:var(--accent);width:fit-content}
+.work-presets .work-choices,.work-batch {margin-top:10px}
+.work-presets [data-name] {width:min(100%,220px);font-size:13px}
+.preset-list b {overflow-wrap:anywhere;margin-right:auto}
+.work-hit {display:grid;position:relative;min-width:0}
+.work-hit [data-hit] {position:absolute;top:8px;right:8px;z-index:1;width:21px;height:21px;accent-color:var(--accent);box-shadow:0 0 0 3px var(--surface);background:var(--surface)}
+.work-hit:has(:checked) .work-choice {border-color:var(--accent);background:var(--accent-soft)}
+.work-batch {margin-bottom:10px}
 .work-heading {display:grid;grid-template-columns:auto 1fr;gap:14px}
 .work-heading h2 {font-size:17px}
 .workshop .work-files {background:color-mix(in srgb,var(--bg) 78%,var(--surface));border:1px dashed var(--line);margin-top:18px;border-radius:var(--radius);padding:14px}

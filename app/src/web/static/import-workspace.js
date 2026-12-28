@@ -1,16 +1,49 @@
 import {createEditor} from '/editor.js';
+import {usageRows, usageMarkup} from '/ai-editor.js';
 import {askConfirmation} from '/dialog.js';
 import {helpTip} from '/media-meta.js';
 import {ImportReviewPaused} from '/import-tag-review.js';
 
+// The browser-to-library body has its own limit, independent of model input size.
+function* packets(batches){
+  const encoder=new TextEncoder(),limit=8*1024*1024-65536;
+  const bytes=value=>encoder.encode(JSON.stringify(value)).length+1;
+  let packet=[],size=0;
+  for(const {items,...header} of batches){
+    const overhead=bytes({...header,items:[]});
+    let batch;
+    for(const item of items){
+      const n=bytes(item);
+      if(n+overhead>limit)throw new Error('单件作品的标签资料过大，请精简后再试。');
+      if(size+n+(batch?0:overhead)>limit){
+        yield packet;
+        packet=[];size=0;batch=null;
+      }
+      if(!batch){batch={...header,items:[]};packet.push(batch);size+=overhead;}
+      batch.items.push(item);size+=n;
+    }
+  }
+  if(packet.length)yield packet;
+}
+
 export function createImportWorkspace(options, selectRoute, refreshLibrary) {
   const {host,api,esc,dirty,fail}=options;
   const drafts=new Map();
+  const limits={max_mib:32,max_images:512,max_requests:8};
+  let preview='',limitsOpen=false;
+  function capacity(){
+    return '<details class="batch-limits" '+(limitsOpen?'open':'')+'><summary>分批与预估</summary>'+
+      helpTip('分批与预估','batchCapacity',esc,'预估只在电脑上准备图文。到达请求上限会停止，已收到的结果可继续审核。')+
+      [['max_images','每次最多图片',512],['max_mib','图文容量 MiB',32],['max_requests','本轮最多请求',100]].map(([key,label,max])=>
+        '<label>'+label+'<input type="number" inputmode="numeric" min="1" max="'+max+'" data-limit="'+key+'" value="'+esc(String(limits[key]))+'"></label>').join('')+
+      '<button type="button" class="button" data-estimate>'+ (choosing?'预估所选':'预估全部')+'</button></details>'+
+      '<small class="batch-estimate" role="status">'+esc(preview)+'</small>';
+  }
   const tagHistory=new Map();
   const sidebar=document.createElement('aside');
   sidebar.className='editor-sidebar import-batches';
   let current=null, multiple=false, changing=false, run=null, sequence=0;
-  let visible=false, notice='', choosing=false, anchor=null, batchScrollTop=0;
+  let usage='',usageOpen=true,visible=false, notice='', choosing=false, anchor=null, batchScrollTop=0;
 
   function publish(message='',failed=false){
     if(!visible && message)notice=failed?'打标出错':'打标已结束';
@@ -56,13 +89,19 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
     const entries=[...drafts.values()];
     sidebar.innerHTML='<div class="editor-items"><h3>导入批次</h3><div class="import-batch-list"></div></div>'+
       '<div class="editor-tools import-batch-ai"><div class="help-label"><strong>批次打标</strong>'+
-      helpTip('批次打标','importBatches',esc,'使用当前成员列选定的模型和打标方式。')+'</div>'+
-      (run?'<strong class="batch-current" role="status"></strong><button type="button" class="button" data-import-stop>停止后续打标</button>':
+      helpTip('批次打标','importStream',esc,'将所选批次一起发给当前模型，逐件接收建议。停止接收无法撤回已发送的内容。')+'</div>'+
+      (run?'<strong class="batch-current" role="status"></strong><button type="button" class="button" data-import-stop>停止接收</button>':
         (choosing?'':'<button type="button" class="button" data-import-all data-tag-write>全部打标</button>')+
         '<button type="button" class="button" data-import-choose aria-expanded="'+choosing+'">'+(choosing?'退出选择':'打标选中批次')+'</button>')+
       (choosing&&!run?'<small>单击选一批，Ctrl 增减，Shift 连选。</small><div class="import-batch-options">'+
         entries.map(d=>'<button type="button" class="button" data-import-check="'+esc(d.id)+'" aria-pressed="'+d.selected+'">'+batchCaption(d)+'</button>').join('')+
-        '</div><button type="button" class="button primary" data-import-run data-tag-write data-disabled-reason="请先选择要打标的批次。" '+(entries.some(d=>d.selected)?'':'disabled')+'>开始打标</button>':'')+'</div>';
+        '</div><button type="button" class="button primary" data-import-run data-tag-write data-disabled-reason="请先选择要打标的批次。" '+(entries.some(d=>d.selected)?'':'disabled')+'>开始打标</button>':'')+
+      (!run?capacity():'<small class="batch-attempt"></small>')+
+      (usage&&!choosing?'<details class="ai-usage" '+(usageOpen?'open':'')+'><summary>本轮批次用量</summary>'+usage+'</details>':'')+'</div>';
+    const limitsPanel=sidebar.querySelector('.batch-limits');
+    if(limitsPanel)limitsPanel.ontoggle=()=>{if(limitsPanel.isConnected)limitsOpen=limitsPanel.open;};
+    const panel=sidebar.querySelector('.ai-usage');
+    if(panel)panel.ontoggle=()=>{if(panel.isConnected)usageOpen=panel.open;};
     const list=sidebar.querySelector('.import-batch-list');
     list.innerHTML=entries.map(d=>
       '<button type="button" class="editor-item '+(current===d?'active':'')+'" aria-pressed="'+(current===d)+'" data-batch-id="'+esc(d.id)+'"><span class="member-copy"><strong>第 '+d.number+' 次导入</strong><span class="member-name">'+esc(batchName(d))+'</span><small class="batch-progress" aria-busy="'+!!d.running+'">'+esc(progressText(d))+'</small></span></button>').join('');
@@ -76,13 +115,14 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
   }
   function updateCurrentProgress(){
     const label=sidebar.querySelector('.batch-current');
-    if(label&&run?.draft)label.textContent='第 '+run.draft.number+' 次导入 · '+run.draft.status;
+    if(label&&run?.estimate)label.textContent='正在本地预估…';
+    else if(label&&run?.draft)label.textContent='第 '+run.draft.number+' 次导入 · '+run.draft.status;
   }
   async function load(draft){
     if(draft.loading)return draft.loading;
     if(draft.editor)return;
     draft.panel=document.createElement('div');
-    draft.editor=createEditor({...options,host:draft.panel,workspaceLocked:()=>Boolean(run)||changing,dirty:value=>{draft.dirty=value;syncDirty();},
+    draft.editor=createEditor({...options,host:draft.panel,workspaceLocked:()=>changing||!!run?.pending.has(draft),dirty:value=>{draft.dirty=value;syncDirty();},
       importSession:{history:tagHistory, batch:draft.number},
       onPending:count=>{
         if(draft.pending===count)return;
@@ -96,8 +136,12 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
         const badge=sidebar.querySelector('[data-batch-id="'+CSS.escape(draft.id)+'"] .batch-progress');
         if(badge){badge.textContent=progressText(draft);badge.setAttribute('aria-busy',String(running));}
         if(run?.draft===draft)updateCurrentProgress();
-        if(!running && run?.draft===draft)run.failed ||= failed;
-        publish(!running && run?.draft!==draft?'第 '+draft.number+' 次导入打标 · '+status:'',failed);
+        const involved=run?.pending.has(draft);
+        if(!running && involved){
+          run.failed ||= failed;
+          run.pending.delete(draft);
+        }
+        publish(!running && !involved?'第 '+draft.number+' 次导入打标 · '+status:'',failed);
       },
       finish:(...args)=>finishDraft(draft,...args),afterRender:()=>{if(current===draft)sidebarContent();}});
     draft.loading=draft.editor.open(new URLSearchParams({upload:draft.id}));
@@ -127,6 +171,7 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
     if(current!==draft){
       const list=sidebar.querySelector('.import-batch-list');
       if(list?.isConnected)batchScrollTop=batchScrollRegion(list).scrollTop;
+      current?.editor?.closeQuickTags();
       current?.editor?.collect();
       current?.panel.querySelectorAll('audio,video').forEach(player=>player.pause());
     }
@@ -228,45 +273,154 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
     }
   }
   function resetWorkspace(){
-    tagHistory.clear();
+    usage='';preview='';tagHistory.clear();
     current=null;multiple=false;sequence=0;choosing=false;anchor=null;batchScrollTop=0;
     sidebar.replaceChildren();host.replaceChildren();host.hidden=true;
   }
-  async function analyze(all){
-    if(run||changing||[...drafts.values()].some(d=>d.running))throw new Error('请等待当前打标完成。');
+  function stopReceiving(){
+    if(!run)return;
+    run.controller.abort();
+  }
+  async function analyze(all,estimate=false){
+    if(run||changing||[...drafts.values()].some(d=>d.running||d.editor?.busy))throw new Error('请等待当前打标完成。');
     const selection=[...drafts.values()].filter(d=>all||d.selected);
     if(!selection.length)throw new Error('请先勾选要打标的导入批次。');
     const configuration=current?.editor?.configuration;
     if(!configuration)throw new Error('请先在成员列的 AI 打标中选择连接与模型。');
-    choosing=false;
-    for(const d of selection)d.status='等待打标';
-    const job={stop:false,draft:null,failed:false};run=job;
-    const outcomes=[];
-    publish();
+    if(document.documentElement.classList.contains('android')&&selection.some(d=>!d.id.startsWith('pc-')))
+      throw new Error('请先把手机本地批次传到电脑待导入，再接手打标。');
+    for(const input of sidebar.querySelectorAll('[data-limit]')){
+      if(!input.value||!input.checkValidity()){
+        limitsOpen=input.closest('details').open=true;input.focus();
+        throw new Error('请填写 1 至 '+input.max+' 之间的整数。');
+      }
+    }
+    preview='';
+    if(!estimate){
+      choosing=false;usage='';limitsOpen=false;
+      for(const d of selection)d.status='等待打标';
+    }
+    const job={estimate,stop:false,draft:null,failed:false,pending:new Set(selection),controller:new AbortController()};
+    run=job;
+    const groups=[],items=[];
+    let failure,complete=false,local=0,received=0,offset=0,attempts=0,spent=0,requests=0;
+    const totals={},reports={},plan={planned:0,input_bytes:0,works:0,images:0,local:0};
+    function combine(base,delta){
+      const result={...base};
+      for(const [key,value] of Object.entries(delta))result[key]=(result[key]||0)+value;
+      return result;
+    }
+    job.controller.signal.addEventListener('abort',()=>{if(!failure)job.stop=true;},{once:true});
+    function advance(){
+      const next=groups.find(g=>!g.task.done);
+      job.draft=next?.draft;
+      if(next)next.task.progress();
+    }
+    function receive({kind,value}){
+      if(job.stop||run!==job)return;
+      if(kind==='error')throw new Error(value);
+      if(estimate){
+        if(kind==='result'){
+          Object.assign(plan,combine(plan,value));
+          complete=true;
+        }
+        return;
+      }
+      if(kind==='attempt'||kind==='split'){
+        if(kind==='attempt')attempts=spent+value;
+        const status=sidebar.querySelector('.batch-attempt');
+        if(status)status.textContent=kind==='split'?'容量超限，正在拆分':'请求 '+attempts+' / '+limits.max_requests;
+      }else if(kind==='item'){
+        const item=items[offset+value.index];
+        if(!item)throw new Error('收到未知的作品编号。');
+        if(value.reused||value.unchanged)local++;
+        received++;
+        item.task.receive(item.index,value);
+        if(item.draft===job.draft)advance();
+      }else if(kind==='usage'||kind==='result'){
+        const combined=combine(totals,value.usage);
+        const combinedReports=combine(reports,value.reports||Object.fromEntries(Object.keys(value.usage).map(key=>[key,1])));
+        usage=usageMarkup(usageRows(requests+value.requests,local,combined,combinedReports),esc);
+        if(kind==='result'){
+          requests+=value.requests;
+          Object.assign(totals,combined);Object.assign(reports,combinedReports);
+          attempts=spent+(value.attempts??value.requests);
+          complete=true;
+        }
+      }
+    }
+    sidebarContent();publish();
     try{
       for(const draft of selection){
-        if(job.stop||!drafts.has(draft.id))break;
-        job.draft=draft;draft.status='正在打标…';sidebarContent();
-        try{
-          await load(draft);
-          if(job.stop){draft.status='已停止。';break;}
-          draft.editor.collect();
-          draft.status=await draft.editor.runImport(configuration);
-        }catch(error){draft.status=error.message;job.failed=true;}
-        outcomes.push('第 '+draft.number+' 次导入：'+draft.status);
+        if(job.stop)break;
+        await load(draft);
+        if(job.stop)break;
+        draft.editor.collect();
+        const task=await draft.editor.prepareImport(configuration,job.controller,estimate);
+        if(!task){
+          job.pending.delete(draft);draft.status='没有待打标的成员。';
+          continue;
+        }
+        groups.push({draft,task});
+        task.batch.items.forEach((_,index)=>items.push({draft,task,index}));
+      }
+      if(job.stop||!groups.length)return;
+      if(!estimate)advance();
+      for(const batches of packets(groups.map(g=>g.task.batch))){
+        if(job.stop)break;
+        spent=attempts;
+        if(spent>=limits.max_requests)throw new Error('已达到本轮请求上限，可继续未完成的作品。');
+        complete=false;
+        const payload={...groups[0].task.settings,...limits,max_requests:limits.max_requests-spent,estimate_only:estimate,batches};
+        await api('/api/ai/tag/stream',payload,{signal:job.controller.signal,receive});
+        if(!complete&&!job.stop)throw new Error('连接已中断，已保留收到的建议。');
+        offset+=batches.reduce((n,b)=>n+b.items.length,0);
+      }
+      if(job.stop)return;
+      if(estimate){
+        limitsOpen=false;
+        preview='上次预估 · '+plan.works+' 件，'+plan.images+' 张图，约 '+(plan.input_bytes/1048576).toFixed(2)+' MiB，预计 '+plan.planned+' 次请求，本地复用 '+plan.local+' 件。'+
+          (plan.planned>limits.max_requests?'超出本轮上限，将分轮完成。':'未向模型发送。');
+      }else{
+        if(groups.some(g=>!g.task.done))throw new Error('部分作品没有收到结果，请继续未完成的作品。');
+        api('/api/logs/event',{phase:'ai.batch',outcome:'finished',completed:received,failed:0,usage:{requests,reused:local,...totals},reports}).catch(()=>{});
+      }
+    }catch(error){
+      if(!job.stop){
+        failure=error;job.failed=true;
+        if(estimate)preview=error.message;
+        else usage='<small role="alert">'+esc(error.message)+'</small>'+usage;
+        job.controller.abort();
       }
     }finally{
-      if(run===job){
-        for(const d of selection)if(d.status==='等待打标')d.status='未开始';
+      if(run===job&&estimate){
+        if(job.stop)preview='已停止预估。';
+        run=null;sidebarContent();publish();
+      }else if(run===job){
+        for(const {draft,task} of groups){
+          if(task.done)continue;
+          task.finish(failure,job.stop);
+          if(job.stop&&!task.started)draft.status='未开始';
+        }
+        for(const d of job.pending)d.status=failure?.message||'未开始';
+        if(job.stop)usage='<small>已停止接收，服务未报告完整用量。</small>'+usage;
+        if(attempts)usage='<small>已发起 '+attempts+' / '+limits.max_requests+' 次请求</small>'+usage;
         run=null;sidebarContent();
-        publish((job.stop?'按批次打标已停止':'按批次打标已结束')+'。'+outcomes.join('\n'),job.failed);
+        const outcomes=selection.map(d=>'第 '+d.number+' 次导入：'+d.status);
+        publish((job.stop?'按批次打标已停止':failure?'按批次打标中断：'+failure.message:'按批次打标已结束')+'。'+outcomes.join('\n'),job.failed);
       }
     }
   }
   sidebar.addEventListener('scroll',e=>{
     if(e.target.matches('.editor-items,.import-batch-list'))batchScrollTop=e.target.scrollTop;
   },true);
-  sidebar.addEventListener('input',e=>e.stopPropagation());
+  sidebar.addEventListener('input',e=>{
+    e.stopPropagation();
+    if(e.target.matches('[data-limit]')){
+      limits[e.target.dataset.limit]=e.target.value===''?'':Number(e.target.value);
+      preview=sidebar.querySelector('.batch-estimate').textContent='';
+    }
+  });
   sidebar.addEventListener('keydown',e=>{
     if(e.key!=='Escape'||!choosing||!e.target.closest('.import-batch-ai')||e.target.closest('.help-tip'))return;
     e.preventDefault();
@@ -279,10 +433,12 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
     const button=e.target.closest('button');
     if(!button||changing||current?.editor?.busy)return;
     try{
-      if(button.hasAttribute('data-import-stop')){if(run){run.stop=true;run.draft?.editor?.stopImport();}return;}
-      if(button.hasAttribute('data-import-choose')){choosing=!choosing;sidebarContent();sidebar.querySelector('[data-import-choose]').focus();return;}
+      if(button.hasAttribute('data-import-stop')){stopReceiving();return;}
+      if(button.hasAttribute('data-estimate')){await analyze(!choosing,true);return;}
+      if(button.hasAttribute('data-import-choose')){preview='';choosing=!choosing;sidebarContent();sidebar.querySelector('[data-import-choose]').focus();return;}
       if(button.hasAttribute('data-import-all')||button.hasAttribute('data-import-run')){await analyze(button.hasAttribute('data-import-all'));return;}
       if(button.dataset.importCheck){
+        preview=sidebar.querySelector('.batch-estimate').textContent='';
         const entries=[...drafts.values()], target=drafts.get(button.dataset.importCheck);
         const additive=e.ctrlKey||e.metaKey;
         if(!additive)for(const d of entries)d.selected=false;
@@ -328,7 +484,9 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
     flush(leaving=false){
       return Promise.all([...drafts.values()].map(d=>d.editor?.flush(leaving)));
     },
+    showQuickTags(){if(!changing)current?.editor?.showQuickTags();},
     suspend(){
+      current?.editor?.closeQuickTags();
       current?.editor?.collect();
       current?.editor?.flush().catch(fail);
       current?.panel.querySelectorAll('audio,video').forEach(player=>player.pause());
@@ -337,7 +495,7 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
       publish();
     },
     async hide(discard){
-      if(run){run.stop=true;run.draft?.editor?.stopImport();}
+      stopReceiving();
       changing=true;
       try{
         // Keep the visible editor usable if releasing another batch fails.
@@ -357,7 +515,7 @@ export function createImportWorkspace(options, selectRoute, refreshLibrary) {
     get currentId(){return current?.id||drafts.keys().next().value;},
     get canSuspend(){return !changing&&!current?.editor?.busy;},
     get active(){return drafts.size>0;},
-    get busy(){return changing||Boolean(run)||Boolean(current?.editor?.busy);},
-    async save(){if(!changing&&!run)await current?.editor?.save();}
+    get busy(){return changing||Boolean(current?.editor?.busy);},
+    async save(){if(!changing)await current?.editor?.save();}
   };
 }

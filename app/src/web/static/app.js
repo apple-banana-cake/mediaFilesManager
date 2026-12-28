@@ -1,8 +1,10 @@
+import {gridSpeed} from '/grid-speed.js';
+import {bindTagSearch} from '/tag-search.js';
 import {createImportWorkspace} from '/import-workspace.js';
-import {askConfirmation, readResponse} from '/dialog.js';
+import {askConfirmation, readResponse, consumeEvents} from '/dialog.js';
 import {startTagReview} from '/tag-review.js';
 import {explain, installButtonFeedback, setTagWriteLock} from '/button-feedback.js';
-import {tagMark, publishedText, observeCategoryColors, helpTip} from '/media-meta.js';
+import {tagMark, publishedText, observeCategoryColors, helpTip, matchLabels, reducedQuery} from '/media-meta.js';
 import {createEditor} from "/editor.js";
 import {linkList} from "/links.js";
 import {createAuthorBrowser} from "/authors.js";
@@ -13,6 +15,7 @@ import {
 import {createTagManager} from "/management.js";
 import {createGroupBrowser} from "/groups.js";
 import {observeRoaming, upgradeRoamingPosters} from "/roaming.js";
+import {rememberView} from '/discovery.js';
 import {createRoamHome} from "/roam-home.js";
 import {createRoamReader} from "/roam-reader.js";
 import {addPlaybackOptions, playbackKind, previewMarkup} from "/playback.js";
@@ -22,6 +25,11 @@ import {renderSettings} from "/settings-page.js";
 import {createSourceSearch} from "/source-search.js";
 import {tools, renderTools, renderDuplicates} from "/tools.js";
 import {catalog} from "/tool-catalog.js";
+import {renderBoard} from '/board.js';
+import {createReading,videoMarks,seekTo} from '/reading.js';
+import {organize,historyMarkup} from '/organize.js';
+import {removalNotes} from '/versions.js';
+import {createToolFlow} from '/tool-flow.js';
 import {renderWorkshop} from "/workshop.js";
 import {installPhoneUI} from "/phone-ui.js";
 "use strict";
@@ -80,6 +88,9 @@ const S = {
   tasks: [], taskSignature: "", load: 0, management: "tag", authorPage: 0, archivePage: 0
 };
 const authorOrigins = [];
+const toolFlow=createToolFlow({api,modal,closeModal,navigate,meta:()=>S.meta,pageState,esc,icon,toast,
+  restore:page=>{S.toolReturn=page;location.hash=page.hash;}
+});
 let replayingEdit = false;
 let toastTimer, searchTimer, lastHash = location.hash, modalCleanup = null, modalSave = null, pollTimer, pollSettings;
 let pollTools, workshop;
@@ -218,12 +229,13 @@ async function api(path, body, options = {}) {
     ...(body === undefined ? {} : {"Content-Type": "application/json", "X-Library-Token": S.meta.token}),
     ...options.headers
   };
+  const {receive,...fetchOptions}=options;
   const response = await fetch(path, {
     cache: "no-store",
-    ...(body === undefined ? {} : {method: "POST", body: JSON.stringify(body)}), ...options,
+    ...(body === undefined ? {} : {method: "POST", body: JSON.stringify(body)}), ...fetchOptions,
     headers
   });
-  return readResponse(response);
+  return receive ? consumeEvents(response,receive) : readResponse(response);
 }
 
 function size(value) {
@@ -322,6 +334,7 @@ function button(text, action, extra = '') {
 }
 
 function staticHelp() {
+  $('#filters').insertAdjacentHTML('afterbegin', '<span class="help-label search-example">多词搜索 · 海边 帆船 -夜景 ' + hint('多词搜索','wordSearch') + '</span>');
   for (const [selector, label, key] of [['#filter-tags', '包含标签', 'includeTags'], ['#filter-exclude', '排除标签', 'excludeTags'], ['#filter-mode', '匹配方式', 'tagMode'], ['.collection-label', '智能集合', 'smartCollection']]) {
     const node = $(selector), container = node.closest('label') || node, first = container.firstChild;
     const text = document.createElement('span');
@@ -355,7 +368,7 @@ function renderNavigation() {
       (key === 'roam' && S.route === 'browse') || (key === 'tools' && inTool);
     return `<button class="nav-item ${active ? "active" : ""}" data-route="${key}" title="${label}" ${active ? 'aria-current="page"' : ""}>${icon(key === "manage" ? "tags" : key === "roam" ? "browse" : key)}<span class="nav-text">${label}</span>${key === "library" ? `<span class="nav-count">${Object.values(S.meta.stats).reduce((total, entry) => total + entry.count, 0)}</span>` : ""}</button>`;
   }).join("");
-  const builtins = [["favorites", "我的收藏", "favorite"], ["recent", "最近导入", "recent"], ["untagged", "尚未分类", "folder"], ["unauthored", "未标记发布者", "person"], ["missing", "文件待检索", "missing"]];
+  const builtins = [["favorites", "我的收藏", "favorite"], ["recent", "最近接收", "recent"], ["untagged", "尚未分类", "folder"], ["unauthored", "未标记发布者", "person"], ["missing", "文件待检索", "missing"]];
   $("#collections").innerHTML = builtins.map(([key, label, symbol]) => `<button class="nav-item ${S.spec.collection === key ? 'active' : ''}" data-collection="${key}" title="${label}">${icon(symbol)}<span class="nav-text">${label}</span></button>`).join("") + S.meta.collections.map(row => `<div class="nav-item"><button class="icon-button" data-saved="${row.id}" title="${esc(row.name)}">${icon("group")}</button><button class="nav-text collection-open" data-saved="${row.id}">${esc(row.name)}</button><button class="icon-button collection-delete" data-delete-collection="${row.id}" title="删除集合" aria-label="删除${esc(row.name)}">×</button></div>`).join("");
   const stats = Object.values(S.meta.stats);
   $("#storage-info").textContent = `${stats.reduce((n, v) => n + v.count, 0)} 份媒体 · 原始大小 ${size(stats.reduce((n, v) => n + v.size, 0))}`;
@@ -395,6 +408,8 @@ function syncFilters() {
   const tags = S.meta.tags.map(t => `<option value="${t.id}">${esc(t.category_name ? `${t.category_name} / ${t.name}` : t.name)}</option>`).join("");
   updateFilterOptions("filter-tags", tags);
   updateFilterOptions("filter-exclude", tags);
+  bindTagSearch($("#filter-tags"), S.meta.tags);
+  bindTagSearch($("#filter-exclude"), S.meta.tags);
   updateFilterOptions("filter-author", options(S.meta.authors, "所有发布者"));
   updateFilterOptions("filter-platform", options(S.meta.platforms, "所有平台"));
   const fields = {
@@ -411,6 +426,9 @@ function syncFilters() {
     if (select.selectedOptions.length === ids.size && [...select.selectedOptions].every(o => ids.has(Number(o.value)))) continue;
     for (const option of select.options) option.selected = ids.has(Number(option.value));
   }
+  const newest = $('#sort option[value=newest]');
+  const sortLabel = S.spec.keyword ? '精确优先 · 最近接收' : '最近接收';
+  if (newest.textContent !== sortLabel) newest.textContent = sortLabel;
   $("#sort").value = S.sort;
   const count = Object.entries(S.spec).filter(([k, v]) => k !== "keyword" && k !== "media_type" && v && (!Array.isArray(v) || v.length)).length;
   $("#filter-count").textContent = count || "";
@@ -427,6 +445,7 @@ function syncRoamGridActions() {
 }
 
 function filterChanged() {
+  clearTimeout(searchTimer);
   const input = $("#search");
   if (document.activeElement === input) S.searchFocus = {start: input.selectionStart, end: input.selectionEnd};
   const spec = {...S.spec, keyword: input.value.trim()};
@@ -474,6 +493,7 @@ async function routePage() {
   if (!S.meta) return;
   if (S.route === 'settings') await settingsWrites;
   const requestedHash = location.hash;
+  if (requestedHash !== lastHash) clearTimeout(searchTimer);
   if (sourceSearch.active && requestedHash !== lastHash &&
       (sourceSearch.dialogOpen || requestedHash.split('?')[0] !== '#source')) sourceSearch.close();
   if (requestedHash.startsWith('#tag-review') && !reviewSession) {
@@ -513,6 +533,7 @@ async function routePage() {
       $('#editor-page').hidden = false;
     }
     S.load++;
+    gridRequests.cancel();
     roamHome.leave();
     reader.close(false);
     clearCardPreviews();
@@ -581,6 +602,9 @@ async function routePage() {
   const key = route + "|" + JSON.stringify(spec) + "|" + (params.get("page") || 0) + "|" + (params.get("sort") || "newest") + "|" + themes;
   const item = Number(params.get("item"));
   if (S.key === key) {
+    // The user may return to the same text after aborting a still pending search.
+    if (['library','browse'].includes(S.route) && S.gridQuery !== mediaQuery().toString())
+      await loadMedia();
     if (!item) closeDetail(false);
     await restorePageState(item);
     return;
@@ -595,6 +619,7 @@ async function routePage() {
   closeModal(false);
   document.body.classList.remove("browsing");
   S.load++;
+  gridRequests.cancel();
   S.route = Object.hasOwn(labels, route) ? route : "library";
   leaveWorkshop();
   pollTools = null;
@@ -641,12 +666,14 @@ async function routePage() {
 }
 
 async function restorePageState(item) {
-  const saved = S.editorReturn || S.authorReturn;
+  const saved = S.editorReturn || S.authorReturn || S.toolReturn;
+  S.toolReturn = null;
   S.editorReturn = null;
   S.authorReturn = null;
   if (saved?.group)
     await groupBrowser.open(await api("/api/detail?id=" + saved.group), {resume: true});
   if (item) await openDetail(item);
+  else if (saved?.detail) await openDetail(saved.detail,true);
   if (saved) {
     S.selected = new Set(saved.selected);
     updateSelection();
@@ -654,16 +681,10 @@ async function restorePageState(item) {
   }
 }
 
-const searchMatchLabels = {
-  notes: "个人备注", description: "作品简介", url: "来源网址",
-  link_alias: "链接名称", alias: "显示别名",
-  original_name: "文件名"
-};
-
 function searchMatchMarkup(hit) {
   if (!hit) return "";
   const source = hit.member ? `组内：${hit.member} · ` : hit.member === "" ? "组内作品 · " : "";
-  return `<div class="card-search-match"><span class="search-match-source">${esc(source + searchMatchLabels[hit.field])}</span><span>${esc(hit.before)}<mark>${esc(hit.match)}</mark>${esc(hit.after)}</span></div>`;
+  return `<div class="card-search-match"><span class="search-match-source">${esc(source + matchLabels[hit.field])}</span><span>${esc(hit.before)}<mark>${esc(hit.match)}</mark>${esc(hit.after)}</span></div>`;
 }
 
 function card(row) {
@@ -671,14 +692,14 @@ function card(row) {
   const accessibleName = esc(title(row) || `作品 ${mid}`);
   const group = row.group;
   const roaming = S.route === "browse";
-  const montage = group?.previews.length ? `<span class="group-montage" data-count="${group.previews.length}">${group.previews.map(id => `<span><img src="/thumb/${id}" loading="lazy" alt=""></span>`).join("")}</span>` : "";
+  const montage = group?.previews.length ? `<span class="group-montage" data-count="${group.previews.length}">${group.previews.map(id => `<span><img src="/thumb/${id}" loading="lazy" fetchpriority="low" decoding="async" alt=""></span>`).join("")}</span>` : "";
   const groupCount = group && !roaming ? `<span class="group-count">${group.member_count} 项</span>` : "";
   const preview = `/thumb/${mid}`;
   const poster = roaming && ['image', 'video'].includes(kind);
   const dimensions = roaming && row.width > 0 && row.height > 0 ? `width="${Number(row.width)}" height="${Number(row.height)}"` : '';
   const previewButton = `<button class="card-preview" data-open="${mid}" aria-label="查看${accessibleName}">` +
     `<span class="placeholder">${icon(kind)}</span>` +
-    `${group ? montage + groupCount : !row.missing ? `<img src="${preview}" ${dimensions} ${poster ? `data-roam-poster="${mid}"` : ''} loading="lazy" decoding="async" alt="">` : ''}` +
+    `${group ? montage + groupCount : !row.missing ? `<img src="${preview}" ${dimensions} ${poster ? `data-roam-poster="${mid}"` : ''} loading="lazy" fetchpriority="low" decoding="async" alt="">` : ''}` +
     `<span class="card-type">${icon(kind)}${types[kind] || "文件"}${kind === 'audio' && row.duration ? ' · ' + time(row.duration) : ''}</span>` +
     `${row.missing ? '<span class="card-missing">文件待检索</span>' : ''}</button>`;
   return `<article class="media-card ${S.selected.has(mid) ? 'selected' : ''}" data-id="${mid}">` +
@@ -693,6 +714,7 @@ function card(row) {
     `${searchMatchMarkup(row.search_match)}</div></article>`;
 }
 
+const gridRequests = gridSpeed(api, androidPage);
 let stopCardPreviews = null;
 
 function clearCardPreviews() {
@@ -702,7 +724,8 @@ function clearCardPreviews() {
 
 function renderCards(grid, markup) {
   clearCardPreviews();
-  grid.innerHTML = markup;
+  const stopImages = gridRequests.mount(grid, markup, S.route === 'library');
+  stopCardPreviews = stopImages;
   if (S.route === 'browse') {
     const stopPosters = upgradeRoamingPosters(grid, reportRoamFailure);
     const stopPlayback = observeRoaming(grid, {
@@ -712,6 +735,7 @@ function renderCards(grid, markup) {
     stopCardPreviews = () => {
       stopPosters();
       stopPlayback();
+      stopImages();
     };
   }
 }
@@ -719,12 +743,23 @@ function renderCards(grid, markup) {
 function gridMarkup() {
   if (S.items.length) return S.items.map(card).join("");
   const filtered = Object.keys(S.spec).length;
-  if (filtered) return empty("search", "没有匹配结果", "请调整搜索或筛选条件。", button("清除筛选", "clear-filters"));
+  if (filtered) {
+    const shorter = reducedQuery(S.spec.keyword);
+    const only = S.spec.keyword && Object.keys(S.spec).some(k => k !== 'keyword');
+    return empty("search", "没有匹配结果", "试试减少关键词，或去掉类型、标签等筛选条件。",
+      (shorter ? button("去掉最后一个词", "less-words") : "") +
+      (only ? button("只保留关键词", "only-words") : "") + button("清除筛选", "clear-filters"));
+  }
   return empty("image", "媒体库为空", androidPage ? "导入图片、动图、视频或音频。" : "将图片、动图、视频或音频拖到这里，或选择文件和文件夹。", button(icon("add") + "导入媒体", "import"));
+}
+
+function mediaQuery() {
+  return new URLSearchParams({spec: JSON.stringify(S.spec), offset: S.page * 60, sort: S.sort});
 }
 
 async function loadMedia(preserve = true, sharedPage = false, validateOnly = false) {
   const load = ++S.load;
+  const signal = gridRequests.start(S.meta);
   const scroll = window.scrollY;
   const grid = $("#media-grid");
   grid.setAttribute("aria-busy", "true");
@@ -733,7 +768,7 @@ async function loadMedia(preserve = true, sharedPage = false, validateOnly = fal
     grid.innerHTML = Array.from({length: 8}, () => '<div class="skeleton"></div>').join("");
   }
   try {
-    const query = new URLSearchParams({spec: JSON.stringify(S.spec), offset: S.page * 60, sort: S.sort});
+    const query = mediaQuery();
     grid.className = "media-grid" + (S.view === "list" ? " list" : S.route === "browse" ? " roam" : "");
     const queryKey = query.toString();
     let painted;
@@ -745,8 +780,8 @@ async function loadMedia(preserve = true, sharedPage = false, validateOnly = fal
         grid.removeAttribute('aria-busy');
       }
     }
-    const data = await api("/api/media?" + query);
-    if (load !== S.load || !['library', 'browse'].includes(document.body.dataset.page)) return;
+    const data = await api("/api/media?" + query, undefined, {signal});
+    if (signal.aborted || load !== S.load || !['library', 'browse'].includes(document.body.dataset.page)) return;
     S.gridQuery = queryKey;
     S.items = data.items;
     S.total = data.total;
@@ -757,7 +792,7 @@ async function loadMedia(preserve = true, sharedPage = false, validateOnly = fal
     }
     const stats = S.meta.stats;
     $("#type-tabs").innerHTML = [["", "全部"], ...Object.entries(types)].map(([key, label]) => `<button class="type-tab ${(S.spec.media_type || '') === key ? 'active' : ''}" data-type="${key}" aria-pressed="${(S.spec.media_type || '') === key}">${label}<small>${key ? (stats[key]?.count || 0) : Object.values(stats).reduce((a, v) => a + v.count, 0)}</small></button>`).join("");
-    const special = {favorites: "我的收藏", recent: "最近导入", untagged: "尚未分类", unauthored: "未标记发布者", missing: "文件待检索"};
+    const special = {favorites: "我的收藏", recent: "最近接收", untagged: "尚未分类", unauthored: "未标记发布者", missing: "文件待检索"};
     if (special[S.spec.collection]) $("#page-title").textContent = special[S.spec.collection];
     $("#result-count").textContent = `共 ${S.total.toLocaleString()} 项${S.total > 60 ? ` · 第 ${S.page * 60 + 1}–${S.page * 60 + S.items.length} 项` : ""}`;
     document.body.classList.toggle('browsing', S.route === 'browse');
@@ -770,7 +805,9 @@ async function loadMedia(preserve = true, sharedPage = false, validateOnly = fal
       $("#author-profile").innerHTML = `<div class="author-profile"><div class="avatar">${esc(author.name[0])}</div><div><h3>${esc(author.name)}</h3><p>${esc(author.introduction || "还没有发布者介绍")}</p>${button("编辑资料", "edit-author", `data-id="${author.id}"`)}</div></div>`;
     updateSelection();
     if (preserve) window.scrollTo(0, scroll);
+    if (S.route === "library" && (S.page + 1) * 60 < S.total) gridRequests.preload(query, (S.page + 1) * 60);
   } catch (error) {
+    if (signal.aborted) return;
     if (load === S.load) {
       clearCardPreviews();
       grid.innerHTML = empty("library", "暂时无法载入", error.message, button("重新加载", "refresh"));
@@ -876,9 +913,15 @@ function detailHeader(id) {
     `<button class="icon-button" data-action="detail-close" aria-label="关闭详情">×</button></div></div>`;
 }
 
+function phoneShare(row) {
+  return api('/phone/share', {id:row.id, ...(row.media_type==='group' ? {members:row.member_count} : {})});
+}
+
 function detailActions(row, id, lossy, revealFolder) {
+  const share = androidPage && !row.missing && (row.media_type !== 'group' || row.member_count)
+    ? button(row.media_type === 'group' ? '分享整组 ZIP' : '分享', 'phone-share') : '';
   const common = `<button class="button" data-favorite="${id}">${row.favorite ? '★ 已收藏' : '☆ 收藏'}</button>` +
-    button("编辑媒体", "edit-detail");
+    button("编辑媒体", "edit-detail") + share;
   const actions = row.media_type === "group"
     ? revealFolder + button("重命名组", "rename-group")
     : `<a class="button" href="/media/${id}?download=1">${lossy ? "下载已压缩文件" : "下载原文件"}</a>` +
@@ -893,13 +936,18 @@ function detailAnnotations(row) {
     `<h3>来源链接</h3>${linkList(row.links, esc) || '<p class="hint">暂无链接</p>'}`;
 }
 
+const libraryTime = value => value?.slice(0, 19).replace('T', ' ') || '—';
+
 function detailMetadata(row, lossy) {
+  const received = row.group
+    ? '导入时成组，按成员中最晚的接收时间排列。手动建组显示建组时间。'
+    : '文件完整进入待导入区的时间。隔几天再确认，仍按收到的时间排列。';
   return `<dl class="detail-meta">` +
     `<div><dt>分辨率</dt><dd>${row.width ? `${row.width} × ${row.height}` : '—'}</dd></div>` +
     `<div><dt>${row.group ? '成员文件总大小' : lossy ? '原始文件大小' : '文件大小'}</dt><dd>${size(row.group ? row.group.total_size : row.file_size)}</dd></div>` +
     (lossy ? `<div><dt>压缩后大小</dt><dd>${size(row.lossy_size)}</dd></div>` : '') +
     `<div><dt>上传时间</dt><dd>${esc(publishedText(row.published_at))}</dd></div>` +
-    `<div><dt>导入日期</dt><dd>${esc(row.imported_at?.slice(0, 10))}</dd></div>` +
+    `<div><dt>接收时间${hint('接收时间', 'receiptTime', received + '旧版已入库的作品保留原导入时间。')}</dt><dd>${esc(libraryTime(row.imported_at))}</dd></div>` +
     `<div><dt>时长</dt><dd>${time(row.duration)}</dd></div>` +
     `<div><dt>原始名称</dt><dd>${esc(row.original_name)}</dd></div>` +
     `<div><dt>文件状态</dt><dd>${row.missing ? '等待重新定位' : lossy ? (row.converted_ext === '.webp' ? '已无损转换为 WebP' : '已进行有损压缩') : '已记录'}</dd></div></dl>`;
@@ -929,11 +977,13 @@ async function openDetail(id, forceInfo = false) {
   const row = await api("/api/detail?id=" + id);
   if (request !== detailRequest) return;
   S.detail = row;
+  if (!row.missing) rememberView(S.meta.library_id,row.id);
+  const point=reading.take(row.id);
   if (row.media_type === "group" && !forceInfo) {
     $("#detail").close();
     $("#detail-content").innerHTML = "";
     S.dirty = false;
-    await groupBrowser.open(row);
+    await groupBrowser.open(row,{point});
     return;
   }
   const preview = detailPreviewMarkup(row, id);
@@ -944,6 +994,14 @@ async function openDetail(id, forceInfo = false) {
     `<div class="detail-preview">${preview}</div>` +
     `<div class="detail-body"><h2>${esc(title(row))}</h2>` +
     detailActions(row, id, lossy, revealFolder) +
+    '<div class="detail-actions detail-explore">' + (!row.missing ? button('用工具处理','detail-tools') : '') + button('找相似作品','discover-related') + hint('找相似作品','discovery','用当前作品的标签、发布者和已登记的图片指纹在库内查找。') + '</div>' +
+    (row.versions?.length?'<div class="detail-explore">同一作品 · '+row.versions.map((mid,i)=>
+      '<button type="button" class="button" '+(mid===row.id?'disabled':'data-open="'+mid+'"')+'>'+(i?'版本 '+(i+1):'主版本')+'</button>').join('')+'</div>':'')+
+    (row.media_type==='image'&&!row.missing?'<div class="detail-explore">'+button('按画面找图','visual-related')+hint('按画面找图','workvisual','按色调、构图、风格和标签找近似画面。')+'</div>':'')+
+    '<div class="detail-explore">'+button(row.history?.later?'移出稍后整理':'稍后整理','later-detail')+button('放到灵感板','board-detail')+hint('稍后整理','organize','保存到电脑的整理清单，可在工具的整理中心继续处理。')+'</div>'+
+    (row.media_type!=='group'&&!row.missing?'<div class="detail-explore">'+button('保存接续位置','save-reading')+hint('保存接续位置','sharedReading','将当前作品和播放位置保存到电脑，已配对设备可在漫游首页继续。')+'</div>':'')+
+    (row.media_type==='video'&&!row.missing?'<section data-video-marks></section>':'')+
+    historyMarkup(row,esc,hint)+
     detailAnnotations(row) +
     detailMetadata(row, lossy) +
     `<label class="field">显示别名<input id="detail-alias" value="${esc(row.alias || '')}" placeholder="填写显示别名" maxlength="300"></label>` +
@@ -958,6 +1016,10 @@ async function openDetail(id, forceInfo = false) {
       `<p class="disk-folder"><strong>库内文件夹</strong>　${row.disk_folder ? esc(row.disk_folder) : '等待路径检索整理'}</p>`
     );
   const detailPreview = $("#detail-content .detail-preview");
+  const playback=detailPreview.querySelector('video,audio');
+  if(point?.seconds)seekTo(playback,point.seconds);
+  reading.follow(row,playback);
+  if(row.media_type==='video'&&!row.missing)videoMarks($('[data-video-marks]'),row,playback,{api,modal,closeModal,esc,hint,toast});
   if (S.route === 'browse' || reader.active) {
     const player = detailPreview.querySelector('audio,video');
     if (player) player.loop = S.meta.settings.roam_media_loop;
@@ -1128,8 +1190,11 @@ async function addSelectedToGroup() {
   await results();
 }
 
-function remove(mids, {names = [], wholeGroup = false} = {}) {
+async function remove(mids, {names = [], wholeGroup = false, peers = []} = {}) {
   if (!mids.length) return;
+  let warnings=[];
+  if(!peers.length&&S.detail?.versions?.length&&mids.includes(S.detail.id))peers=[S.detail.versions];
+  try{warnings=await removalNotes(api,mids,peers);}catch(error){toast(error.message,true);return;}
   const selected = new Set(mids);
   const includesGroup = [S.detail, ...S.items].some(row => row?.media_type === 'group' && selected.has(row.id));
   const trash = includesGroup ? '' : '<option value="trash">媒体文件送入系统回收站</option>';
@@ -1139,6 +1204,7 @@ function remove(mids, {names = [], wholeGroup = false} = {}) {
     '移除所选媒体',
     `<p class="hint">将移除 ${mids.length} 项记录，并保存可恢复的标记与关系。</p>
     ${wholeGroup ? '<p class="check-warning">有一组图片已全部选中，移除后这组将没有保留项。请核对选择。</p>' : ''}
+    ${warnings.length ? '<p class="check-warning">本页同组保留项中未见以下资料，请先核对。移除不会自动转移资料。</p><ul class="check-remove-list">'+warnings.map(w=>'<li>'+esc(w)+'</li>').join('')+'</ul>':''}
     ${names.length ? '<ul class="check-remove-list">' + names.map(name=>`<li>${esc(name)}</li>`).join('') + '</ul>' : ''}
     <label class="field">处理方式<select id="remove-mode">${trash}<option value="record">仅移除记录，保留媒体文件</option></select></label>
     <p class="hint">${hint}</p>`,
@@ -1188,14 +1254,14 @@ function importDialog() {
 
 let incomingFiles = Promise.resolve();
 
-function upload(files, config = false) {
+function upload(files, config = false, fromTool=null) {
   const batch = Array.from(files);
-  const receive = incomingFiles.then(() => receiveFiles(batch, config));
+  const receive = incomingFiles.then(() => receiveFiles(batch, config, fromTool));
   incomingFiles = receive.catch(() => {});
   return receive;
 }
 
-async function receiveFiles(files, config) {
+async function receiveFiles(files, config, fromTool) {
   if (reviewBusy()) {
     explain(lockReason);
     return;
@@ -1220,7 +1286,7 @@ async function receiveFiles(files, config) {
   );
   try {
     // Always receive the batch ID so cancellation during startup can release it.
-    uid = (await api('/api/upload/start', {})).upload_id;
+    uid = (await api('/api/upload/start', fromTool?{from_tool:fromTool}:{})).upload_id;
     if (signal.aborted) {
       await discard();
       return;
@@ -1285,9 +1351,13 @@ async function renderOther() {
     await pollTools(S.tasks);
   } else if (Object.hasOwn(catalog,S.route)) {
     document.body.dataset.workshop = '';
-    workshop = renderWorkshop(view, S.route, {api, hint, icon, esc, size, navigate, toast, pollTasks, upload, androidPage, openEditor, spec:S.spec});
+    workshop = renderWorkshop(view, S.route, {api, hint, icon, esc, size, navigate, toast, pollTasks, upload, androidPage, openEditor, spec:S.spec, toolFlow, read:(source,trigger)=>reader.open(source,trigger), meta:S.meta});
     pollTools = workshop.poll;
     await pollTools(S.tasks);
+  } else if (S.route === 'board') {
+    await renderBoard(view,{api,esc,hint,toast,spec:S.spec,dirty:v=>{S.dirty=v;},navigate,clean});
+  } else if (S.route === 'organize') {
+    await organize(view,{api,esc,hint,toast,openEditor,navigate,spec:S.spec,page:S.page,meta:S.meta});
   } else if (S.route === 'source') {
     sourceSearch.page(view);
   } else if (S.route === 'authors') {
@@ -1356,7 +1426,7 @@ function renderTasks() {
 
   view.innerHTML = `<div class="panel" id="task-list"><h3>后台任务 ${hint("后台任务", 'tasks', "后台任务按顺序执行。本次运行保留最近 100 条，导入批次可跨次查看。")}</h3>
     ${S.tasks.map(taskRow).join('') || empty('tasks', '暂无任务', '导入、转换和备份的进度会出现在这里。')}</div>
-    <div class="panel"><h3>最近导入批次</h3>${S.meta.batches.map(b => `<div class="manage-row"><div class="row-main"><h3>${esc(b.created_at)}</h3>
+    <div class="panel"><h3>最近导入批次</h3>${S.meta.batches.map(b => `<div class="manage-row"><div class="row-main"><h3>开始导入 ${esc(libraryTime(b.created_at))}</h3>
     <p>${esc(b.status === 'finished' ? '导入结束' : b.status === 'cancelled' ? '已取消' : '未完成')}</p></div>${button('查看媒体', 'batch', `data-id="${esc(b.id)}"`)}</div>`).join('') || '<p>还没有导入批次。</p>'}</div>`;
   for (const node of $$('details[data-failures]', view)) {
     const id = node.dataset.failures;
@@ -1438,7 +1508,7 @@ async function pollTasks() {
         await loadMedia(true, false, !playbackChanged);
       } else if (S.route === 'roam') await roamHome.render(S.spec, S.page, reader.position());
       else if (S.route === 'settings') S.meta.settings = pollSettings('library', meta.settings);
-      else if (['archives', 'authors', 'manage', 'duplicates'].includes(S.route)) await renderOther();
+      else if (['archives', 'authors', 'manage', 'duplicates', 'organize'].includes(S.route)) await renderOther();
     }
     pollErrors.delete('tasks');
     if (S.route === 'settings' && !editor.active) pollSettings?.('tasks', S.tasks);
@@ -1541,6 +1611,7 @@ function exportMediaDialog() {
     },
     '开始打包'
   );
+  bindTagSearch($('#export-tags'), S.meta.tags);
 }
 
 async function action(key, node) {
@@ -1549,6 +1620,31 @@ async function action(key, node) {
     S.dirty = false;
   }
   switch (key) {
+    case 'board-detail':
+    case 'board-selected':
+      return navigate('board',{ids:key==='board-detail'?[S.detail.id]:[...S.selected]});
+    case 'save-reading':
+      return reading.publish({id:S.detail.id,seconds:$('#detail .detail-preview :is(video,audio)')?.currentTime||0});
+    case 'later-detail':
+    case 'later-selected': {
+      const row=key==='later-detail'?S.detail:null;
+      const done=!!row?.history?.later;
+      await api('/api/organize',{op:done?'done':'add',ids:row?[row.id]:[...S.selected]});
+      if(row&&row===S.detail){
+        row.history={...row.history,later:!done};
+        node.textContent=done?'稍后整理':'移出稍后整理';
+      }
+      toast(done?'已移出稍后整理。':'已加入「工具 → 整理中心」。');
+      break;
+    }
+    case 'detail-tools':
+      return toolFlow.choose({ids:[S.detail.id],flow:S.spec.flow,origin:{...pageState(),detail:S.detail.id}});
+    case 'selection-tools':
+      return toolFlow.choose({ids:[...S.selected]});
+    case 'visual-related':
+      return navigate('visual',{inputs:[S.detail.id]});
+    case 'discover-related':
+      return navigate('roam', {mode:'discover',pick:'similar',anchor:S.detail.id});
     case 'find-source':
       sourceSearch.open(Number(node.dataset.id), node.closest('#detail')?.querySelector('.detail-preview video,.detail-preview audio'));
       break;
@@ -1566,7 +1662,7 @@ async function action(key, node) {
       break;
     }
     case 'roam-read-current': {
-      if (S.gridQuery !== new URLSearchParams({spec: JSON.stringify(S.spec), offset: S.page * 60, sort: S.sort}).toString()) break;
+      if (S.gridQuery !== mediaQuery().toString()) break;
       const source = {
         ids: S.items.map(row => row.id), index: 0, label: $('#page-title').textContent,
         page: S.page, total: S.total, spec: S.spec, sort: S.sort, origin: location.hash,
@@ -1594,8 +1690,8 @@ async function action(key, node) {
       break;
 
     case 'capture-open': {
-      const uid = S.pendingCapture;
-      if (uid && !editor.active && await clean()) await claimCapture(uid);
+      const pending = S.pendingCapture;
+      if (pending && !editor.active && await clean()) await claimCapture(pending);
       break;
     }
     case 'bridge-retry':
@@ -1621,6 +1717,10 @@ async function action(key, node) {
     case 'pick-folder':
       $('#folder-picker').click();
       break;
+    case 'less-words':
+      return navigate(S.route, {...S.spec, keyword:reducedQuery(S.spec.keyword)});
+    case 'only-words':
+      return navigate(S.route, {keyword:S.spec.keyword});
     case 'clear-filters':
       navigate(S.route);
       break;
@@ -1656,6 +1756,10 @@ async function action(key, node) {
     }
     case 'edit-detail':
       await batchEdit([S.detail.id]);
+      break;
+    case 'phone-share':
+      $('#detail .detail-preview :is(video,audio)')?.pause();
+      await phoneShare(S.detail);
       break;
     case 'phone-save': {
       const {scope} = await api('/phone/state');
@@ -1970,7 +2074,13 @@ $('#modal').addEventListener('cancel', event => {
 bindDetailDismiss($('#detail'), () => action('detail-close').catch(e => toast(e.message, true)));
 const openImage = createImageViewer($('#lightbox'));
 $('#import').onclick = importDialog;
-$('#refresh').onclick = () => refreshed('已刷新').catch(e => toast(e.message, true));
+$('#refresh').onclick = async () => {
+  if(S.route==='board'&&S.dirty){
+    if(!await clean())return;
+    S.dirty=false;
+  }
+  await refreshed('已刷新').catch(e => toast(e.message, true));
+};
 $('#theme-toggle').onclick = () => toggleTheme().catch(e => toast(e.message, true));
 $('.skip-link').onclick = event => {
   event.preventDefault();
@@ -1983,11 +2093,20 @@ $('#help').innerHTML = icon('help');
 $('#refresh').innerHTML = icon('refresh');
 $('#grid-view').innerHTML = icon('library');
 $('#list-view').innerHTML = icon('list');
-$('#search').addEventListener('input', event => {
-  if (event.isComposing) return;
+let lastInputAt = -Infinity;
+function queueLookup(event) {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(filterChanged, 300);
-});
+  if (event.isComposing) return;
+  const now = performance.now(), gap = now - lastInputAt;
+  lastInputAt = now;
+  const quick = !event.target.value.trim() || event.inputType === 'insertFromPaste';
+  const delay = quick ? 0 : gap < 120 ? 200 : gap < 230 ? 150 : 95;
+  gridRequests.cancel();
+  searchTimer = setTimeout(filterChanged, delay);
+}
+$('#search').addEventListener('compositionstart', () => clearTimeout(searchTimer));
+$('#search').addEventListener('compositionend', queueLookup);
+$('#search').addEventListener('input', queueLookup);
 $('#search').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.isComposing) {
     clearTimeout(searchTimer);
@@ -2141,6 +2260,12 @@ document.addEventListener('keydown', event => {
     if (sourceSearch.dialogOpen || key === 'f') return;
   }
   if (editor.active) {
+    if (key === 'f2' && !shortcut && !event.altKey && !event.shiftKey && !event.repeat &&
+        !event.isComposing && event.keyCode !== 229 && !document.querySelector('dialog[open]')) {
+      event.preventDefault();
+      editor.showQuickTags();
+      return;
+    }
     if (shortcut && key === 's') {
       event.preventDefault();
       if (!document.querySelector('dialog[open]')) editor.save().catch(error => toast(error.message, true));
@@ -2238,13 +2363,26 @@ window.addEventListener('beforeunload', e => {
 });
 window.addEventListener('hashchange', () => routePage().catch(e => toast(e.message, true)));
 
-async function claimCapture(uid, automatic = false) {
+async function appendCaptures(drafts) {
+  for (const entry of drafts) {
+    if (!importEditor.active) break;
+    if (entry.manual || importEditor.ids.includes(entry.id)) continue;
+    const {claimed} = await api('/api/capture/ack', {upload_id: entry.id, append: true});
+    if (claimed && importEditor.active) importEditor.add([entry]);
+  }
+}
+
+async function claimCapture([{id: uid}, ...rest], automatic = false) {
   const {claimed} = await api('/api/capture/ack', {upload_id: uid});
   if (!claimed || editor.active) return;
   if (automatic && (document.hidden || S.dirty || S.modalDirty || document.querySelector('dialog[open]'))) return;
   S.pendingCapture = null;
   $('#capture-banner').hidden = true;
-  await openEditor({upload: uid}, true);
+  if (await openEditor({upload: uid}, true) && rest.length) {
+    // Open the current batch before attaching its siblings, without waiting for another poll.
+    await routePage();
+    await appendCaptures(rest);
+  }
 }
 
 function renderImportLink({count, visible = false, running = false, notice = ''}) {
@@ -2309,7 +2447,10 @@ async function poll() {
     pollErrors.delete('capture');
     updateCaptureStatus(status);
     rememberDesktopRequests(status);
-    const drafts = status.drafts || [];
+    const available = status.drafts || [];
+    // Never let a batch released to the phone take priority over incoming transfers.
+    const incoming = available.filter(entry => !entry.manual);
+    const drafts = incoming.length ? incoming : available;
     const restored = drafts[0]?.restored;
     // Until the user opens a restored batch it remains available to other pages.
     // Once claimed, the workspace owns the link, including AI progress and notices.
@@ -2329,13 +2470,9 @@ async function poll() {
       if ((editor === importEditor && importEditor.currentId === upload) || await openEditor({upload}))
         S.requestedDraft = null;
     } else if (status.upload_id && !reviewBusy()) {
-      S.pendingCapture = status.upload_id;
+      S.pendingCapture = drafts.length ? drafts : [{id: status.upload_id}];
       if (importEditor.active && !document.hidden) {
-        for (const entry of drafts) {
-          if (!importEditor.active || entry.manual || importEditor.ids.includes(entry.id)) continue;
-          const {claimed} = await api('/api/capture/ack', {upload_id: entry.id});
-          if (claimed && importEditor.active) importEditor.add([entry]);
-        }
+        await appendCaptures(drafts);
         $('#capture-banner').hidden = true;
       } else if (restored) {
         $('#capture-banner').hidden = true;
@@ -2343,7 +2480,7 @@ async function poll() {
         $('#capture-banner').hidden = false;
         $('#capture-banner').textContent = '已获取作品，可在结束当前编辑后处理导入。';
       } else if (drafts[0]?.auto_open !== false && !editor.busy && !document.hidden && !S.dirty && !S.modalDirty && !document.querySelector('dialog[open]')) {
-        await claimCapture(status.upload_id, true);
+        await claimCapture(S.pendingCapture, true);
       } else {
         $('#capture-banner').hidden = false;
         $('#capture-banner').innerHTML = `有 ${drafts.length || 1} 批待处理导入。 ${button('打开编辑页', 'capture-open')}`;
@@ -2392,7 +2529,10 @@ const tagManager = createTagManager({
   authorEditor: id => openEditor(id ? {author: id} : {"new-author": 1}),
   fail: error => toast(error.message, true)
 });
+const reading=createReading({api,meta:()=>S.meta,esc,hint,toast,navigate});
 const groupBrowser = createGroupBrowser({
+  reading,
+  share: androidPage ? phoneShare : null,
   api, esc, title, size, icon, hint, openMember: openItem,
   editInfo: id => openDetail(id, true),
   close: () => {
@@ -2401,6 +2541,7 @@ const groupBrowser = createGroupBrowser({
   changed: () => refreshed(''), fail: error => toast(error.message, true)
 });
 const roamHome = createRoamHome({
+  reading,
   host: $('#roam-home'), api, meta: () => S.meta, esc, title, icon, hint,
   reportRoamFailure,
   navigate: (spec, page) => navigate('roam', spec, page, null, {sort: 'newest'}),
@@ -2411,6 +2552,8 @@ const sourceSearch = createSourceSearch({
   api, esc, icon, hint, title, androidPage, meta: () => S.meta
 });
 const reader = createRoamReader({
+  reading,
+  share: androidPage ? phoneShare : null,
   dialog: $('#roam-reader'), api, meta: () => S.meta, esc, title, icon, openItem,
   reportRoamFailure,
   fail: error => toast(error.message, true),

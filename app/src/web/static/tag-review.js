@@ -1,5 +1,6 @@
-import {askConfirmation,readResponse} from '/dialog.js';
+import {askConfirmation,readResponse,consumeEvents} from '/dialog.js';
 import {pagination} from '/controls.js';
+import {activityHeader,createActivity,waitingView} from '/tag-activity.js';
 
 const types={rename:'重命名',move:'调整分类',merge:'合并标签',split:'拆分标签'};
 const escapeText=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -7,10 +8,12 @@ const escapeText=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<
 function wirePanes(root){
   const grid=root.querySelector('.org-panes'),bar=root.querySelector('.org-divider');
   const left=root.querySelector('#org-activity'),right=root.querySelector('#org-review');
+  const scroll=left.querySelector('.org-scroll');
   const toggles=[...root.querySelectorAll('[data-pane]')];
   const minLeft=260,minRight=340,barWidth=12;
   let ratio=0.43,mode='both',compactPane='activity';
   function draw(){
+    const follow=scroll.clientHeight&&scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<30;
     const room=grid.clientWidth-barWidth;
     const single=room<minLeft+minRight&&mode==='both'?compactPane:mode;
     left.hidden=single==='review';
@@ -18,6 +21,8 @@ function wirePanes(root){
     bar.hidden=single!=='both';
     const side=Math.max(minLeft,Math.min(room-minRight,Math.round(room*ratio)));
     grid.style.gridTemplateColumns=bar.hidden?'minmax(0,1fr)':side+'px '+barWidth+'px minmax('+minRight+'px,1fr)';
+    // The initial full-width view can become a column in the same frame as the last packet.
+    if(follow&&!left.hidden)scroll.scrollTop=scroll.scrollHeight;
     bar.setAttribute('aria-valuemin',minLeft);
     bar.setAttribute('aria-valuemax',Math.max(minLeft,room-minRight));
     bar.setAttribute('aria-valuenow',side);
@@ -159,110 +164,45 @@ function setupReview(root,result){
   }};
 }
 
-async function consume(response,receive){
-  if(!response.ok)await readResponse(response);
-  const reader=response.body.getReader(),decoder=new TextDecoder();
-  const fragments=[];
-  try{
-    for(;;){
-      const {value,done}=await reader.read();
-      const lines=decoder.decode(value,{stream:!done}).split('\n');
-      const tail=lines.pop();
-      for(const line of lines){
-        fragments.push(line);
-        const packet=fragments.join('');
-        fragments.length=0;
-        if(packet)receive(JSON.parse(packet));
-      }
-      if(tail)fragments.push(tail);
-      if(done)break;
-    }
-  }finally{reader.releaseLock();}
-}
-
 export function startTagReview(root,launch,{pageId,id,close,notice,onSaved}){
   root.innerHTML='<header class="org-header"><div><h1>AI 标签整理</h1><p id="org-context"></p></div>'+
     '<nav aria-label="显示分栏"><button class="button" data-pane="activity" aria-controls="org-activity">模型活动</button>'+
     '<button class="button" data-pane="review" aria-controls="org-review">整理建议</button></nav></header>'+
-    '<div class="org-panes"><section id="org-activity"><header><h2>模型活动</h2></header><div class="org-scroll">'+
-    '<ol id="org-events" aria-label="活动记录"></ol><section hidden><h3>思考摘要</h3><pre id="org-summary"></pre></section>'+
-    '<section hidden><h3>模型输出</h3><pre id="org-output"></pre><p id="org-output-status"></p></section></div></section>'+
+    '<div class="org-panes"><section id="org-activity">'+activityHeader(escapeText)+'</section>'+
     '<div class="org-divider" tabindex="0" role="separator" aria-label="调整分栏宽度" aria-orientation="vertical" aria-controls="org-activity"></div>'+
     '<section id="org-review"><header><h2>整理建议</h2><label hidden><input type="checkbox" id="org-all">选择全部</label></header>'+
-    '<p id="org-receipt" role="status" hidden></p><div class="org-scroll"><p id="org-note">模型回复完整并校验后，建议会按类型列在这里。</p><div id="org-rows"></div><div id="org-pages"></div></div></section></div>'+
+    '<p id="org-receipt" role="status" hidden></p><div class="org-scroll">'+waitingView+
+    '<p id="org-note">等待时可浏览媒体库，点顶部「标签整理」返回。</p><div id="org-rows"></div><div id="org-pages"></div></div></section></div>'+
     '<footer class="org-footer"><div><strong id="org-state" role="status">正在生成建议…</strong><span id="org-selection"></span></div>'+
     '<button class="button" id="org-exit">结束整理</button><button class="button primary" id="org-save" disabled>确认保存勾选项</button></footer>';
   const $=id=>root.querySelector('#org-'+id),panes=wirePanes(root);
-  $('context').textContent=launch.scopeLabel+' · '+launch.profile+' · '+launch.request.model;
+  $('context').textContent=launch.scopeLabel+' · '+launch.profile;
   const controller=new AbortController();
   const headers={'Content-Type':'application/json','X-Library-Token':launch.token,'X-Library-Page':pageId};
-  let review,running=true,saving=false,closed=false,frame=0;
+  let review,running=true,saving=false,closed=false;
   let visible=true,complete=false;
-  const buffers={},limit=32000;
-  const scroll=$('activity').querySelector('.org-scroll');
-  function updateActivity(render){
-    // Validation can finish before the last animation frame paints the model text.
-    const follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<30;
-    render();
-    if(follow)scroll.scrollTop=scroll.scrollHeight;
-  }
+  const activity=createActivity($,launch.request);
   function release(){
     return fetch('/api/ai/review-release',{method:'POST',headers,body:JSON.stringify({review_id:id}),keepalive:true}).catch(()=>{});
   }
-  function log(message,final=false){
-    const item=document.createElement('li');
-    item.textContent=message;
-    const list=$('events');
-    updateActivity(()=>{
-      if(list.children.length>=80)list.firstElementChild.remove();
-      list.append(item);
-      if(final&&buffers.output){
-        $('output-status').textContent=message+(buffers.output.clipped?' · 仅预览最后约 32,000 个字符':'');
-      }
-    });
-  }
-  function flush(){
-    frame=0;
-    updateActivity(()=>{
-      for(const [kind,buffer] of Object.entries(buffers)){
-        const node=$(kind);
-        node.parentElement.hidden=false;
-        node.textContent=(buffer.clipped?'…（仅预览最后约 32,000 个字符）\n':'')+buffer.text;
-      }
-    });
-  }
   function receive({kind,value}){
+    if(closed)return;
     if(kind==='error')throw new Error(value);
-    if(kind==='status'||kind==='tool'){
-      log(kind==='tool'?'模型报告工具调用 · '+value:value);
-    }else if(kind==='summary'||kind==='output'){
-      const buffer=buffers[kind]??={text:'',clipped:false};
-      const text=buffer.text+value;
-      buffer.clipped||=text.length>limit;
-      buffer.text=text.slice(-limit);
-      if(!frame)frame=requestAnimationFrame(flush);
-    }else if(kind==='result'){
-      review=setupReview(root,value);
-      running=false;
-      const count=value.suggestions.length;
-      $('state').textContent=count?'请审核整理建议':'整理完成';
-      $('note').textContent=count?'改名、移动和合并会影响所有使用该标签的作品。':'所选范围没有需要修改的标签。';
-      const {input,cached,output,reasoning}=value.usage||{};
-      if(input!=null || output!=null){
-        log('总输入 '+(input??'未报告')+' · 缓存读取 '+(cached??'未报告')+' · 总输出 '+(output??'未报告')+' · 其中推理 '+(reasoning??'未报告'));
-        if(cached!=null && output!=null && cached<=input && input+output>0)
-          log('命中输入占全部 token '+(100*cached/(input+output)).toFixed(2)+'%');
-      }
-      log('已完成校验，生成 '+count+' 条建议',true);
-      panes.ready();
-      reportReview(count?'待审核 '+count+' 条':'整理完成，未发现需要修改的标签',count);
-    }
+    if(kind!=='result')return activity.receive(kind,value);
+    review=setupReview(root,value);
+    running=false;
+    const count=value.suggestions.length;
+    $('state').textContent=count?'请审核整理建议':'整理完成';
+    $('note').textContent=count?'改名、移动和合并会影响所有使用该标签的作品。':'所选范围没有需要修改的标签。';
+    activity.finish('已完成校验，生成 '+count+' 条建议',value.usage||{});
+    panes.ready();
+    reportReview(count?'待审核 '+count+' 条':'整理完成，未发现需要修改的标签',count);
   }
   function dispose(){
     if(closed)return;
     closed=true;
     controller.abort();
-    cancelAnimationFrame(frame);
+    activity.dispose();
     panes.dispose();
     window.removeEventListener('pagehide',dispose);
     window.removeEventListener('beforeunload',warn);
@@ -308,7 +248,7 @@ export function startTagReview(root,launch,{pageId,id,close,notice,onSaved}){
       $('state').textContent=message;
       $('receipt').hidden=false;
       $('receipt').textContent=message;
-      log(message);
+      activity.log(message);
       if(closed)return;
       onSaved(result);
       reportReview(message,left);
@@ -324,14 +264,14 @@ export function startTagReview(root,launch,{pageId,id,close,notice,onSaved}){
   (async()=>{
     try{
       const response=await fetch('/api/ai/organize-tags/stream',{method:'POST',headers,body:JSON.stringify({...launch.request,review_id:id}),signal:controller.signal});
-      await consume(response,receive);
+      await consumeEvents(response,receive);
       if(!review)throw new Error('连接已中断，模型回复不完整。');
     }catch(error){
       if(closed)return;
       running=false;
       await release();
       if(closed)return;
-      log(error.message,true);
+      activity.finish(error.message);
       $('state').textContent='生成未完成';
       $('save').dataset.disabledReason='生成未完成，本轮没有可保存的建议。';
       $('note').textContent=error.message;

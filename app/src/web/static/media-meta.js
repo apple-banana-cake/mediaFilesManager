@@ -1,4 +1,8 @@
+import {bindTagSearch} from '/tag-search.js';
+
 export const HELP = Object.freeze({
+  tagSearch: '输入拼音或首字母即可查找标签和同类名称。例如 bkm 可找到「宝可梦」，lo 可找到「look_outside」。',
+  wordSearch: '用空格分开几个词，作品需全部符合。词前加 - 排除，用英文双引号保留短语。例如 海边 帆船 -夜景。支持标签、发布者和别名。',
   merge: '合并所有作品上的标签并去重。旧名称保留为同类名称，仍可用于搜索和导入。',
   aliases: '同一标签的别名，不区分大小写。每行一个或用逗号分隔。已有同名标签会合并，清空别名仅停止后续匹配。',
   categoryMove: '移动分类会影响所有使用该标签的作品。在编辑页保存或在标签页确认后生效。',
@@ -33,6 +37,17 @@ export const HELP = Object.freeze({
   recovery: '恢复已移除记录的标签、发布者和分组关系。回收的文件还原到原位置后会自动核对并恢复。仅移除记录的项目可在此手动恢复。',
   physicalRename: '勾选后同步修改库内文件名。导入前的源文件保留原名。'
 });
+
+export const matchLabels = {
+  notes:'个人备注', description:'作品简介', url:'来源网址', link_alias:'链接名称',
+  alias:'显示别名', original_name:'文件名', file_name:'磁盘文件名', tag:'标签',
+  tag_alias:'同类名称', author:'发布者', author_alias:'发布者别名'
+};
+
+export function reducedQuery(value) {
+  const terms = String(value || '').match(/-?"[^"]+"(?=\s|$)|\S+/g) || [];
+  return terms.length > 1 ? terms.slice(0, -1).join(' ') : '';
+}
 
 export function helpTip(label, topic, esc, text = HELP[topic]) {
   return `<span class="help-anchor"><button type="button" class="help-tip" data-help="${esc(text)}" data-guide-topic="${esc(topic)}" aria-label="${esc(label)}的说明" aria-expanded="false"></button></span>`;
@@ -161,6 +176,7 @@ export function tagMergeDialog({
       document.querySelector('#tag-merge-new').hidden = !isNew;
       preview();
     };
+  bindTagSearch(document.querySelector('#tag-merge-target'), candidates);
   document.querySelector('#tag-merge-target').onchange = preview;
   for (const id of ['tag-merge-name', 'tag-merge-category'])
     document.getElementById(id).addEventListener('input', preview);

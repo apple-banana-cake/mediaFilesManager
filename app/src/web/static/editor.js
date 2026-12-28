@@ -7,7 +7,10 @@ import {addPlaybackOptions, previewMarkup} from '/playback.js';
 import {reloadMedia} from '/desktop-playback.js';
 import {linkFields, readLinks, wireLinks, linkList} from '/links.js';
 
+import {learnAssignments,learnMerges,publisherHints} from '/habits.js';
 import {createAIEditor} from '/ai-editor.js';
+import {openQuickTags} from '/quick-tags.js';
+import {foldTagQuery, searchTags} from '/tag-search.js';
 import {createBatchTagPage} from '/batch-tag-page.js';
 import {ImportReviewPaused, saveImport, tagVersions} from '/import-tag-review.js';
 
@@ -21,7 +24,7 @@ export function createEditor({
   const phone = document.documentElement.classList.contains('android');
   const localPhoneDraft = () => phone && uid && !uid.startsWith('pc-');
   const handoffLabel = () => !phone ? '交给手机' : localPhoneDraft() ? '传到电脑待导入' : '交回电脑';
-  let settingsTagKey = null;
+  let settingsTagKey = null, quickTags;
   const tagDragType = 'application/x-mfm-tag-' + crypto.randomUUID();
   let groupMode = 'individual', groupName = '', includeExisting = false;
   let originalTags = new Map();
@@ -41,7 +44,7 @@ export function createEditor({
   const ai = createAIEditor({
     host, api, esc, modal, closeModal, workbench, onTagging, onPending,
     hint: (...args) => hint(...args), changed, renderMembers: renderList,
-    locked: () => busy || groupLoading || workspaceLocked(),
+    locked: () => busy || groupLoading || (!ai.streaming && workspaceLocked()),
     context: () => ({
       rows, uid, group, batchRows, libraryId: meta().library_id,
       current: workbench?.current ? (rows.find(r => r.id === workbench.current.id) || workbench.current) : current(),
@@ -62,7 +65,6 @@ export function createEditor({
   const clone = v => JSON.parse(JSON.stringify(v));
   const fold = v => v.trim().toLowerCase().replaceAll('ß', 'ss').replaceAll('ς', 'σ');
   const tagMatches = (t, name) => [t.name, ...(t.aliases || [])].some(v => fold(v) === fold(name));
-  const tagContains = (t, query) => [t.name, ...(t.aliases || [])].some(name => fold(name).includes(query));
   const inTagCategory = (tag, name) => name === null || (tag.category_name || '') === name;
   const hint = (label, topic, text) => helpTip(label, topic, esc, text);
   const actionHelp = {'suspend': 'suspendImport', 'handoff':'phoneHandoff', 'bulk-notes': 'bulkNotes', 'bulk-favorite': 'bulkFavorite'};
@@ -595,9 +597,13 @@ export function createEditor({
   }
 
   function editorOptions() {
-    return `<aside class="editor-options"><section data-page-region><h3>标签</h3>
+    return `<aside class="editor-options"><section data-page-region>
+      <div class="quick-tag-heading"><h3>标签</h3><span class="feature-help">
+        ${b(phone?'快速打标':'快速打标 <kbd>F2</kbd>', 'quick-tags', 'aria-keyshortcuts="F2"')}
+        ${hint('快速打标','quickTags','可用名称、拼音或首字母搜索。按 ↑ ↓ 选择，回车或点候选即可为当前媒体添加或移除标签，保存后生效。')}</span></div>
       <p class="hint">拖动标签边缘到目标分类即可移动。按住 Shift 拖动已选标签，可以一起移动当前媒体的全部标签。保存后，分类变更会影响所有使用这些标签的媒体。</p>
-      <input id="editor-tag-query" type="search" value="${esc(tagQuery)}" placeholder="搜索已有标签" aria-label="搜索已有标签"><div id="editor-categories"></div><div id="editor-tags"></div><div id="editor-tag-pages" class="compact-toolbar"></div><details class="editor-tag-settings"><summary>标签设置 ${hint("标签设置", "tagSettings", "重命名、分类、同类名称、合并和删除操作会影响所有使用该标签的作品，保存编辑页后生效。")}</summary><label class="field"><span class="help-label">选择要设置的标签 ${hint("选择要设置的标签", "tagSettings", "列表跟随上方的搜索结果；清空搜索后显示所选分类的标签。可在列表里按标签名或同类名称继续查找。")}</span><select id="editor-setting-tag" data-search-placeholder="搜索标签" aria-label="选择要设置的标签"></select></label><div class="compact-toolbar">${b("重命名", "tag-rename")}${b("合并标签", "tag-merge")}${b("同类名称", "tag-aliases")}${b("删除标签", "tag-delete")}</div></details>
+      <input id="editor-tag-query" type="search" value="${esc(tagQuery)}" placeholder="搜索已有标签，支持拼音和首字母" aria-label="搜索已有标签">
+      <div id="editor-categories"></div><div id="editor-tags"></div><div id="editor-tag-pages" class="compact-toolbar"></div><details class="editor-tag-settings"><summary>标签设置 ${hint("标签设置", "tagSettings", "重命名、分类、同类名称、合并和删除操作会影响所有使用该标签的作品，保存编辑页后生效。")}</summary><label class="field"><span class="help-label">选择要设置的标签 ${hint("选择要设置的标签", "tagSettings", "列表跟随上方的搜索结果；清空搜索后显示所选分类的标签。可在列表里按标签名、同类名称、拼音或首字母继续查找。")}</span><select id="editor-setting-tag" data-search-placeholder="搜索标签" aria-label="选择要设置的标签"></select></label><div class="compact-toolbar">${b("重命名", "tag-rename")}${b("合并标签", "tag-merge")}${b("同类名称", "tag-aliases")}${b("删除标签", "tag-delete")}</div></details>
       <div class="compact-toolbar"><input id="editor-new-tag" placeholder="新标签名称" aria-label="新标签名称" maxlength="300"></div>
       <div class="compact-toolbar"><input id="editor-new-category" placeholder="选择或输入分类，留空为未分类" aria-label="新标签分类" maxlength="300">${b('添加', 'new-tag')}</div>
       <span class="hint" id="editor-tag-status" role="status"></span></section>` +
@@ -696,8 +702,7 @@ export function createEditor({
   }
 
   function settingTagOptions(candidates, keyword, selectedKey) {
-    const query = fold(keyword);
-    const matches = query ? candidates.filter(tag => tagContains(tag, query)) : candidates;
+    const matches = searchTags(candidates, foldTagQuery(keyword));
     return {
       count: matches.length,
       optionAt: index => settingOption(matches[index]),
@@ -709,8 +714,8 @@ export function createEditor({
     host.querySelector('#editor-tag-status').textContent = '';
     const cats = categories();
     host.querySelector('#editor-categories').innerHTML = [[null, '全部'], ['', '未分类'], ...cats.map(c => [c, c])].map(([value, label]) => `<button type="button" class="category-drop ${category === value ? 'active' : ''}" data-category-filter ${value !== null ? `data-drop-category="${esc(value)}"` : ''}>${value === null ? '' : categoryMark(value, meta().categories.find(c => c.name === value)?.color, esc)}${esc(label)} <small>${tags.filter(t => inTagCategory(t, value)).length}</small></button>`).join('');
-    const query = fold(tagQuery);
-    const filtered = tags.filter(t => inTagCategory(t, category) && tagContains(t, query));
+    const candidates = category === null ? tags : tags.filter(t => inTagCategory(t, category));
+    const filtered = searchTags(candidates, foldTagQuery(tagQuery));
     tagPage = Math.max(0, Math.min(tagPage, Math.ceil(filtered.length / 60) - 1));
     const visible = filtered.slice(tagPage * 60, tagPage * 60 + 60);
     host.querySelector('#editor-tags').innerHTML = visible.map(t => `<button type="button" class="tag-chip draggable-tag ${current().tags.includes(t.key) ? 'selected' : ''}" draggable="true" data-pick-tag="${t.key}" aria-pressed="${current().tags.includes(t.key)}" title="${esc([t.category_name || '未分类', ...(t.aliases || [])].join(' · '))}">${tagMark({...t, category_color: meta().categories.find(c => c.name === t.category_name)?.color}, esc)}<span class="editor-tag-name" draggable="false">${esc(t.name)}</span></button>`).join('') || '<p class="hint">没有匹配的标签</p>';
@@ -737,6 +742,10 @@ export function createEditor({
       ...tags.find(t => t.key === k),
       category_color: meta().categories.find(c => c.name === tags.find(t => t.key === k)?.category_name)?.color
     }, esc)}<span class="editor-tag-name" draggable="false">${esc(tags.find(t => t.key === k)?.name)}</span> ×</button>`).join('');
+    const suggested=host.querySelector('#editor-current-tags');
+    suggested.parentElement.querySelector('[data-publisher-hints]')?.remove();
+    const advice=publisherHints(meta().library_id,current(),tags,authors,esc);
+    if(advice)suggested.insertAdjacentHTML('afterend','<div data-publisher-hints>'+advice+'</div>');
     host.querySelector('#editor-current-authors').innerHTML = '<h3>当前发布者</h3>' + current().authors.map(k => {
       const a = authors.find(a => a.key === k);
       return `${a?.avatar_preview ? `<img class="editor-author-avatar" src="${esc(a.avatar_preview)}" alt="发布者头像">` : ""}<button class="tag-chip selected" type="button" data-pick-author="${k}">${esc(a?.name)} ×</button>${a?.platforms?.length ? `<span class="tag-chip">${esc(a.platforms.join("、"))}</span>` : ""}${linkList(a?.links, esc)}`;
@@ -1046,6 +1055,8 @@ export function createEditor({
         if (!body.items.length) body.items.push({id: rows[0].id});
         const result = uid ? await saveImport(body, originalTags, importSession, submitEdits, esc) : await submitEdits(body);
         tagMap = result.tag_map || {};
+        learnAssignments(meta(),rows,baseline,tags,authors,!!uid);
+        learnMerges(meta(),tagMap);
         saveMessage = result.group_message || '';
       }
       dirty(false);
@@ -1216,6 +1227,22 @@ export function createEditor({
     renderSelected();
   }
 
+  function toggleTag(key) {
+    if (busy || groupLoading || ai.applying || !active || !host.isConnected) return false;
+    const row = current();
+    row.tags = row.tags.includes(key) ? row.tags.filter(k => k !== key) : [...row.tags,key];
+    changed();
+    renderTags();
+    renderSelected();
+    return true;
+  }
+
+  function showQuickTags() {
+    if (busy || groupLoading || ai.applying || !active || aid || batchMode || !rows.length ||
+        !host.isConnected || document.querySelector('dialog[open]')) return;
+    quickTags = openQuickTags({tags, row:current(), esc, toggle:toggleTag});
+  }
+
   async function handleEditorClick(node) {
     if (busy || ai.applying || groupLoading) return;
     const selection = window.getSelection();
@@ -1226,12 +1253,12 @@ export function createEditor({
       renderTags();
       return;
     }
-    if (node.dataset.pickTag || node.dataset.pickAuthor) {
-      const field = node.dataset.pickTag ? 'tags' : 'authors', k = node.dataset.pickTag || node.dataset.pickAuthor;
-      const values = current()[field];
-      current()[field] = values.includes(k) ? values.filter(v => v !== k) : [...values, k];
+    if (node.dataset.editor === 'quick-tags') return showQuickTags();
+    if (node.dataset.pickTag) return toggleTag(node.dataset.pickTag);
+    if (node.dataset.pickAuthor) {
+      const k = node.dataset.pickAuthor, values = current().authors;
+      current().authors = values.includes(k) ? values.filter(v => v !== k) : [...values, k];
       changed();
-      renderTags();
       renderAuthors();
       renderSelected();
       return;
@@ -1407,6 +1434,7 @@ export function createEditor({
   });
 
   async function hide(discard = false) {
+    quickTags?.close();
     openVersion++;
     clearTimeout(draftTimer);
     draftPending = false;
@@ -1427,7 +1455,8 @@ export function createEditor({
   }
 
   return {
-    open, save, hide, fitSidebar, collect, flush,
+    open, save, hide, fitSidebar, collect, flush, showQuickTags,
+    closeQuickTags() {quickTags?.close();},
     importReview() {
       collect();
       return comparison().html;
@@ -1451,8 +1480,7 @@ export function createEditor({
     },
     get name() {return rows[0]?.alias || rows[0]?.original_name || '';},
     get configuration() {return ai.configuration;},
-    runImport: configuration => rows.length ? ai.runImport(configuration) : Promise.resolve('没有待打标的成员。'),
-    stopImport: ai.stop,
+    prepareImport: (configuration,controller,estimate) => rows.length ? ai.prepareImport(configuration,controller,estimate) : null,
     dispose() {
       headingObserver.disconnect();
       window.removeEventListener('resize', fitSidebar);

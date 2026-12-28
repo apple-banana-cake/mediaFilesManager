@@ -265,6 +265,14 @@ final class LocalWeb implements Closeable {
                 case "/phone/shared":
                     if (activity.sharedLink.equals(body.optString("url"))) activity.sharedLink="";
                     break;
+                case "/phone/share":
+                    long id=body.getLong("id");
+                    int members=body.has("members") ? body.getInt("members") : 0;
+                    boolean copy=body.optBoolean("offline");
+                    if (id<=0 || (body.has("members") && (members<=0 || copy)))
+                        throw new IOException("请选择有效的媒体或非空组");
+                    activity.share(id,members,copy ? null : connection.get());
+                    break;
                 case "/phone/pick": activity.select(body.optBoolean("album")); break;
                 case "/phone/scope": offline.set(body); break;
                 case "/phone/sync": offline.sync(); break;

@@ -1,3 +1,6 @@
+import {createDiscovery,rememberView} from '/discovery.js';
+import {reducedQuery} from '/media-meta.js';
+import {bindTagSearch,foldTagQuery,tagMatch} from '/tag-search.js';
 import {upgradeRoamingPosters} from '/roaming.js';
 import {playbackKind, createAnimation, observeRecommendedMedia} from '/playback.js';
 import {createScrollingFeed} from '/roam-gallery.js';
@@ -8,13 +11,14 @@ const PAGE = 60;
 const TOPICS = 12;
 const scrollPositions = new Map();
 
-export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,resume,fail,reportRoamFailure}) {
+export function createRoamHome({reading,host,api,meta,esc,title,icon,hint,navigate,read,resume,fail,reportRoamFailure}) {
   const view=createViews({esc,title,icon});
+  const discovery=createDiscovery({api,meta,esc,hint,title,view,fail});
   let revision=0, state={}, page=0, result=null, shelves=null, activeKey='', activeMode='home';
   let entries=[], scopeTopic, query, focusAfter;
   let releasePosters, releaseLayout, preview, previewTimer, walkBatch;
-  let releaseWalk, feed;
-  let overviewSeed=newSeed();
+  let releaseWalk, feed, pageRequest;
+  let overviewSeed=newSeed(), olderTrail=[];
   let walkPage=null, walkPath=[], walkKey='';
   const rounds=new Map();
   const lastModes=new Map();
@@ -57,8 +61,8 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     const overview=rounds.get(state.seed);
     const related=overview?.related.find(r=>r.id===row.id);
     if(related)return '与收藏的'+(related.anchor_name?'《'+related.anchor_name+'》':'作品')+(related.reason_weight===3?'同有标签「'+related.reason+'」。':'同属发布者「'+related.reason+'」。');
-    if(overview?.older.some(r=>r.id===row.id))return '从较早保存的作品中选出。';
-    if(overview?.recent.some(r=>r.id===row.id))return '最近七天保存的作品。';
+    if(overview?.older.some(r=>r.id===row.id))return '从较早接收的作品中选出。';
+    if(overview?.recent.some(r=>r.id===row.id))return '最近七天接收的作品。';
     if(state.lead?.includes(row.id))return '本轮推荐中的作品。';
     return '从当前浏览范围内随机选出。';
   }
@@ -110,6 +114,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     box.insertAdjacentHTML('beforeend','<span class="rv-preview-error">预览不可用</span>');
   },true);
   function leave() {
+    pageRequest?.abort();
     barSize.disconnect();
     const position=feed?.bookmark()||window.scrollY;
     releaseGrid();
@@ -146,6 +151,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
   }
   function empty(filtered) {
     return `<div class="rv-empty"><h3>${filtered?'没有符合条件的作品':'这里还没有作品'}</h3>
+      ${filtered && reducedQuery(state.q)?'<button class="button" data-rshorter>去掉最后一个词</button>':''}
       ${filtered?'<button class="button" data-rreset>清除浏览条件</button>':'<button class="button" data-action="import">导入媒体</button>'}</div>`;
   }
   function renderResult(firstPage=page,mark=null) {
@@ -168,6 +174,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
       const row=walkPage||items[index]||items[0];
       const prefs=meta().settings;
       area.innerHTML=view.walk(row,index,total,position,items.slice(index+1,index+4),reasonFor(row),prefs);
+      rememberView(meta().library_id,row.id);
       releaseWalk=observeRecommendedMedia(area,row.cover||row,prefs,fail);
       return;
     }
@@ -199,8 +206,11 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     const overviewPage=!Object.hasOwn(modes,spec.mode)||['home','gallery'].includes(spec.mode);
     const mark=(overviewPage||spec.mode==='time') && (pendingResume?.galleryMark || (typeof scroll==='object'?scroll:null));
     releaseGrid();
+    pageRequest?.abort();
+    pageRequest = new AbortController();
+    const {signal} = pageRequest;
     const ticket=++revision;
-    const current=()=>ticket===revision&&!host.hidden;
+    const current=()=>!signal.aborted && ticket===revision&&!host.hidden;
     const walkStep=state.mode==='walk' && spec.mode==='walk' && state.seed===spec.seed && state.at!==spec.at;
     state={...spec}; page=number;
     const mode=overviewPage?'gallery':state.mode;
@@ -218,6 +228,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     if(['themes','walk'].includes(mode))document.querySelector('#page-title').insertAdjacentHTML('beforeend',hint(modes[mode][0],'roamOverview',modes[mode][1]));
     host.innerHTML=nav+header+'<div id="rv-content" aria-busy="true"><div class="rv-skeleton" role="status" aria-label="正在载入作品"></div></div>'+
       '<footer class="rv-footer" aria-hidden="true" hidden>'+icon('browse')+'</footer>';
+    bindTagSearch(host.querySelector('[data-rfield=tag]'),meta().tags);
     const selected=host.querySelector('.rv-nav [aria-current]');
     if(selected){
       const nav=selected.parentElement;
@@ -238,16 +249,29 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
         }
         shelves=overview;
         area.innerHTML=view.home(overview,position)+`<section class="rv-home-gallery" aria-labelledby="rv-gallery-title"><h2 id="rv-gallery-title" tabindex="-1">沉浸画廊</h2>${view.filters({...state,mode:'gallery'},meta(),entries,scopeTopic)}<div id="rv-items" aria-busy="true"></div></section>`;
+        reading.home(area);
         host.querySelector('[data-rjump]').hidden=false;
         releasePosters=upgradeRoamingPosters(area,reportRoamFailure);
       }
+      if(mode==='discover' && (!state.scope||scopeTopic)){
+        query=pageQuery(state,scopeTopic?.scope||{});
+        await discovery.render(area,state,query,current,items=>{
+          result={items,total:items.length};
+        });
+        return;
+      }
       if(directory){
-        const needle=String(state.q||'').trim().toLocaleLowerCase();
-        const matches=entries.filter(t=>(t.name+' '+t.kind).toLocaleLowerCase().includes(needle));
+        const needle=foldTagQuery(String(state.q||''));
+        const matches=entries.filter(t=>(t.name+' '+t.kind).toLocaleLowerCase().includes(needle) ||
+          (t.key.startsWith('tag:') && tagMatch(t,needle).rank));
         const topics=await topicInfo(matches.slice(page*TOPICS,(page+1)*TOPICS));
         if(!current())return;
-        area.innerHTML=(topics.length?view.catalogue(topics):'<div class="rv-empty">没有匹配的主题。 <button data-rreset class="button">清除条件</button></div>')+view.pager(page,matches.length,TOPICS);
+        area.innerHTML=(!needle&&!page?'<div class="version-bar"><b>动态主题展</b>'+hint('动态主题展','exhibits','从当前库挑选至多 36 张作品，点击进入检索工具生成展览。')+
+          [['season','本季回顾'],['tag','今日话题'],['author','今日发布者'],['color','今日色彩']].map(([k,v])=>'<button type="button" class="button" data-exhibit="'+k+'">'+v+'</button>').join('')+'</div>':'')+(topics.length?view.catalogue(topics):'<div class="rv-empty">没有匹配的主题。 <button data-rreset class="button">清除条件</button></div>')+view.pager(page,matches.length,TOPICS);
         host.querySelector('.rv-footer').hidden=false;
+        for(const node of area.querySelectorAll('[data-exhibit]'))node.onclick=()=>{
+          location.hash='#visual?spec='+encodeURIComponent(JSON.stringify({exhibit:node.dataset.exhibit}));
+        };
         if(topics.length)releaseLayout=balanceCardRows(area.querySelector('.rv-topics'));
       } else if(state.scope&&!scopeTopic){
         (area.querySelector('#rv-items')||area).innerHTML='<div class="rv-empty">这个主题已移除。 <button class="button" data-rdirectory>返回主题目录</button></div>';
@@ -262,12 +286,12 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
         let firstPage=mark?Math.floor(mark.index/PAGE):page;
         const offset=(mode==='walk'?Math.floor(at/PAGE):firstPage)*PAGE;
         const address='/api/roam/items?'+query+'&offset='+offset;
-        let data=walkStep && walkBatch?.address===address?walkBatch.data:await api(address);
+        let data=walkStep && walkBatch?.address===address?walkBatch.data:await api(address,undefined,{signal});
         if(!current())return;
         if(mode==='walk' && data.total>0 && at>=data.total){go({...state,at:data.total-1,work:undefined});return;}
         if(mark && offset && !data.items.length){
           firstPage=Math.max(0,Math.ceil(data.total/PAGE)-1);
-          if(data.total)data=await api('/api/roam/items?'+query+'&offset='+firstPage*PAGE);
+          if(data.total)data=await api('/api/roam/items?'+query+'&offset='+firstPage*PAGE,undefined,{signal});
           if(!current())return;
         }else if(offset && !data.items.length){
           if(mode==='walk')go({...state,at:Math.max(0,data.total-1)});
@@ -308,7 +332,8 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
   }
   function reset(){
     const scope=activeMode==='themes'?state.scope:null;
-    go({mode:activeMode,...(scope?{scope}:{}),...(activeMode==='walk'?freshWalk():{})});
+    go({mode:activeMode,...(scope?{scope}:{}),...(activeMode==='walk'?freshWalk():{}),
+        ...(activeMode==='discover'?{pick:state.pick,anchor:state.anchor}:{})});
   }
   function syncFavorite(id,value) {
     const all=[...(result?.items||[]),...(shelves?.recent||[]),...(shelves?.related||[]),...(shelves?.older||[])];
@@ -330,6 +355,7 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     if('rstart' in d){await startWalk();return;}
     if(d.rtopic){go({mode:'themes',scope:d.rtopic});return;}
     if('rdirectory' in d){const from=lastDirectory||[{mode:'themes'},0];focusAfter=state.scope?'[data-rtopic="'+CSS.escape(state.scope)+'"]':null;go(...from);return;}
+    if('rshorter' in d){go({...state,q:reducedQuery(state.q),at:0,work:undefined});return;}
     if('rreset' in d){reset();return;}
     if('rclear' in d){replaceFilter(d.rclear,null);return;}
     if('rpage' in d){go(state,Number(d.page));return;}
@@ -379,7 +405,8 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
       node.disabled=true;
       try{
         overviewSeed=newSeed();
-        const data=await api('/api/roam?section=older&seed='+overviewSeed+'&previous='+shelves.older.map(x=>x.id).join(','));
+        olderTrail=[...new Set([...shelves.older.map(x=>x.id),...olderTrail])].slice(0,60);
+        const data=await api('/api/roam?section=older&seed='+overviewSeed+'&previous='+olderTrail.join(','));
         if(ticket!==revision)return;
         if(!data.older.length){await render(state,page,resume());return;}
         shelves.older=data.older;
@@ -406,7 +433,8 @@ export function createRoamHome({host,api,meta,esc,title,icon,hint,navigate,read,
     }else if('rindex' in d && result){
       const ids=result.items.map(r=>r.id),index=Number(d.rindex);
       if(activeMode==='walk'&&walkPage)ids[(Number(state.at)||0)%PAGE]=walkPage.id;
-      sequence={ids,index,label:scopeTopic?.name||modes[activeMode][0],page:activeMode==='walk'?Math.floor((Number(state.at)||0)/PAGE):page,
+      sequence=activeMode==='discover'?{ids,index,label:discovery.label()}:
+        {ids,index,label:scopeTopic?.name||modes[activeMode][0],page:activeMode==='walk'?Math.floor((Number(state.at)||0)/PAGE):page,
         total:result.total,topic:scopeTopic?.name,roamQuery:query.toString()};
     }
     stopPreview();

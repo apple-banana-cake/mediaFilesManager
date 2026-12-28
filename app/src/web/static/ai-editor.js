@@ -55,6 +55,31 @@ function tagIndex(tags) {
   }};
 }
 
+import {rejected,rules as habitRules} from '/habits.js';
+
+export function usageRows(requests,local,totals,reports){
+  const counts=[['input','总输入'],['cached','缓存读取'],['written','缓存写入'],['uncached','未命中输入'],['output','总输出'],['reasoning','其中推理']];
+  const rows=[['成功请求',requests+' 次'],['本地复用',local+' 件']];
+  if(requests){
+    for(const [key,label] of counts){
+      const partial=reports[key]<requests?'（'+reports[key]+'/'+requests+' 次报告）':'';
+      rows.push([label,reports[key]?totals[key]+partial:'未报告']);
+    }
+    if(reports.input===requests && reports.output===requests)
+      rows.push(['输入与输出合计',String(totals.input+totals.output)]);
+    if(reports.cached===requests && reports.input===requests && totals.input>0 && totals.cached<=totals.input){
+      rows.push(['输入缓存命中率',(100*totals.cached/totals.input).toFixed(2)+'%']);
+      if(reports.output===requests)
+        rows.push(['命中输入占全部 token',(100*totals.cached/(totals.input+totals.output)).toFixed(2)+'%']);
+    }
+  }
+  return rows;
+}
+
+export function usageMarkup(rows,esc){
+  return '<dl>'+rows.map(([key,value])=>'<div><dt>'+esc(key)+'</dt> <dd>'+esc(value)+'</dd></div>').join('')+'</dl>';
+}
+
 export function createAIEditor({host, api, esc, modal, closeModal, hint, context, apply, changed, renderMembers, refreshDraft, locked, workbench, onTagging, onPending}) {
   let state;
   function reset() {
@@ -234,6 +259,12 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       for(const entry of data.results.values())count+=entry.suggestions.length;
     return count;
   }
+  function reviewLocked(){
+    return state.applying || (state.running && !state.stream);
+  }
+  function reviewable(){
+    return [...state.review.results.values()].filter(entry=>entry.suggestions.length&&!state.waiting?.has(entry.id));
+  }
   function draw() {
     const panel = host.querySelector('#ai-editor');
     if (!panel){onPending?.(pendingCount());return;}
@@ -245,7 +276,7 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
     const group = Boolean(c.group || c.stagedGroup);
     if (!workbench && ((!group && scope!=='current') || (row.media_type==='group' && scope==='current'))) state.scope=group?'all':'current';
     if (!group) state.choosing=false;
-    const entries = [...results.values()].filter(entry=>entry.suggestions.length);
+    const entries = reviewable();
     const count = entries.reduce((n,e)=>n+e.suggestions.length,0);
     const badge=host.querySelector('.ai-tool-status');
     if(badge){
@@ -289,21 +320,21 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
         (entries.length>1?button('按相同建议处理','batch-review',applying||running):'');
     const review=state.review.shown!==null?'<section class="ai-review">'+(workbench?'':batchActions)+'<strong class="ai-review-name">'+esc(shown.label)+'</strong><small>'+esc(shown.model)+'</small>'+
         (!workbench&&entries.length>1?'<div class="ai-review-nav">'+button('上一件','prev',idx===0)+'<span>'+(idx+1)+' / '+entries.length+'</span>'+button('下一件','next',idx===entries.length-1)+'</div>':'')+
-        reviewChips(shown,new Map(c.categories.map(cat=>[cat.name,cat.color])),esc,hint)+'</section>':'';
+        reviewChips(shown,new Map(c.categories.map(cat=>[cat.name,cat.color])),esc,hint,habitRules(c.libraryId,'reject'))+'</section>':'';
     const noTargets=state.scope==='selected'&&!selected.size || workbench&&(!workbench.total||state.scope==='current'&&!focused);
     const setup='<div class="ai-setup">'+(profiles.length?picker:'<p class="hint">请先在「设置 → AI 连接」创建连接。</p>')+
       '<div class="ai-fields-row">'+modeSelector+selector+'</div><div class="ai-fields-row">'+effort+ruleSelector+'</div>'+format+
       (state.choosing?'<p class="ai-instruction">在上方列表勾选成员，可跨页选择。</p>':'')+
-      (running?button('停止后续打标','stop'):button(state.interrupted?'继续未完成':'打标','run',applying||picking||!profile||noTargets,applying?'正在应用建议。':picking?'正在读取模型。':!profile?'请先在设置中添加并选择 AI 连接。':'请先选择本次要打标的作品。'))+
+      (running?button(state.stream?'停止接收':'停止后续打标','stop'):button(state.interrupted?'继续未完成':'打标','run',applying||picking||!profile||noTargets,applying?'正在应用建议。':picking?'正在读取模型。':!profile?'请先在设置中添加并选择 AI 连接。':'请先选择本次要打标的作品。'))+
       (!running&&state.review.completed.size?button('重新分析所选范围','refresh-analysis',applying||picking||!profile||noTargets):'')+'</div>';
     const status='<p role="status" class="ai-status" aria-busy="'+running+'">'+esc(state.status)+'</p>';
     const usage=state.usage.length?'<div class="ai-usage"><strong>本轮用量</strong> '+hint('本轮用量','aiUsage','仅统计本轮成功的模型请求。输入命中率用命中输入除以总输入，全部 token 包括输入和输出。')+
-       '<dl>'+state.usage.map(([key,value])=>'<div><dt>'+esc(key)+'</dt> <dd>'+esc(value)+'</dd></div>').join('')+'</dl></div>':'';
+       usageMarkup(state.usage,esc)+'</div>':'';
     if(workbench){
       panel.querySelector('.batch-setup').innerHTML=setup+status+usage;
       panel.querySelector('.batch-review-panel').innerHTML=batchActions+(review||'<p class="hint">'+(count?'在队列中点「待审核」，查看有建议的作品。':'当前没有待审核建议。')+'</p>');
     }else panel.innerHTML=status+(running?setup+review:review+setup)+usage;
-    if (state.review.shown!==null) syncReviewSelection(panel,shown,running||applying);
+    if (state.review.shown!==null) syncReviewSelection(panel,shown,reviewLocked());
   }
   function chooseMembers(enabled) {
     if (enabled && (state.running || locked())) return;
@@ -362,13 +393,17 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
     }
     yield* groupTargets(c.group.id,c,session);
   }
-  async function run(refresh=false, overrideScope=null) {
-    const session=state, c=context(), scope=overrideScope||session.scope, profile=session.profile, model=session.model, effort=session.effort;
+  function beginRun(refresh=false, stream=null, preview=null) {
+    const session=preview?{...state,...preview,review:state.reviews[preview.mode]}:state, c=context(), scope=stream?'all':session.scope, profile=session.profile, model=session.model, effort=session.effort;
     if (!profile || session.running || session.applying || session.requests.get(profile.id)?.cachedOnly===false) return;
     const {rule,compact}=session;
+    session.stream=stream;
+    session.waiting=stream?new Set(c.rows.map(identity)):null;
     session.running=true;session.stop=false;session.status='准备打标…';session.usage=[];
-    onTagging?.(true);
-    if (session.choosing) chooseMembers(false); else draw();
+    if(!preview){
+      onTagging?.(true,stream?'等待打标':'');
+      if (session.choosing) chooseMembers(false); else draw();
+    }
     const catalog=session.mode==='media'?tagIndex(c.tags):null;
     const seen=new Set();
     if(refresh)session.review.refreshDone=new Set();
@@ -381,106 +416,106 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
     }
     const totals={},reports={};
     const categories=c.categories.slice(0,256).map(cat=>cat.name).sort();
-    try {
-      for await(const row of targets(c,scope,session)) {
-        if(session!==state||session.stop) break;
-        const id=identity(row), label=row.alias||row.original_name;
-        if(seen.has(id))continue;
-        seen.add(id);
-        const count=c.uid?(scope==='all'?c.rows.length:scope==='selected'?session.selected.size:1):0;
-        const fraction=count>1?seen.size+' / '+count:'';
-        session.processing=id;session.status='正在处理 '+label+(fraction?' · '+fraction:'')+' · 已完成 '+done;draw();
-        if(c.uid)onTagging?.(true,'正在打标'+(fraction?' · '+fraction:''));
-        const attached=c.currentTags(row);
-        const names=attached.map(tag=>tag.name);
-        try {
-          const payload={profile_id:profile.id,expected_base:profile.base,expected_format:profile.format,model,...(effort?{effort}:{}),
-            compact,rule_id:rule.id,rule_version:rule.version,
-            mode:session.mode,title:label.slice(0,300),description:(row.description||'').slice(0,1600),
-            current:names,current_categories:Object.fromEntries(attached.map(tag=>[tag.name,tag.category_name||''])),categories,
-            reuse:session.review.refreshDone&&!session.review.refreshDone.has(id)?'refresh':'auto',completed:session.review.completed.get(id),
-            ...(c.uid?{upload_id:c.uid,file:row.file}:{media_id:id,group_id:c.group?.id||row.group_id})};
-          if(session.mode==='media'){
-            payload.common=catalog.common;
-            payload.vocabulary=catalog.candidates(names);
-            payload.tag_categories=Object.fromEntries(payload.vocabulary.flatMap(name=>{
-              const tag=catalog.match(name);
-              return tag?[[name,tag.category_name||'']]:[];
-            }));
-          }
-          const data=await api('/api/ai/tag',payload);
-          if (session!==state) return;
-          if(data.skipped){
-            skipped++;
-            session.review.results.delete(id);session.review.completed.delete(id);session.review.checks.delete(id);
-            if(workbench)session.review.outcomes.set(id,'没有现有标签');
-            continue;
-          }
-          if(data.unchanged){countCheck(session.review.checks.get(id));local++;done++;continue;}
-          if(data.reused)local++;
-          else{
-            requests+=data.requests??1;
-            for(const [k,n] of Object.entries(data.usage||{})){
-              totals[k]=(totals[k]||0)+n;reports[k]=(reports[k]||0)+(data.reports?.[k]??1);
-            }
-          }
-          const prior=session.review.results.get(id);
-          const modeled=new Set(data.suggestions.map(s=>s.name));
-          const matches=prior?.model==='采集标签匹配'?prior.suggestions.filter(s=>!modeled.has(s.name)):[];
-          const suggestions=review([...matches,...data.suggestions],catalog,attached);
-          const check=classificationStatus(data.issues,attached,suggestions);
-          session.review.checks.set(id,check);countCheck(check);
-          if(suggestions.length){
-            const entry=reviewEntry(id,label,[profile.name,model,effortLabel(effort),rule.name,compact?'节省用量格式':'完整格式'].join(' · '),suggestions);
-            entry.groupId=payload.group_id;
-            if(workbench){
-              const {id,alias,original_name,media_type,group_id,width,height,missing,rel_path,tags}=row;
-              entry.preview={id,alias,original_name,media_type,group_id,width,height,missing,rel_path,tags};
-            }
-            session.review.results.set(id,entry);
-            session.review.shown??=id;changed();
-          }else session.review.results.delete(id);
-          if(workbench)session.review.outcomes.set(id,suggestions.length?'已审核':'无新建议');
-          if(data.receipt){
-            session.review.completed.set(id,data.receipt);
-            session.review.refreshDone?.add(id);
-          }else session.review.completed.delete(id);
-          done++;
-        } catch(error) {
-          if(workbench)session.review.outcomes.set(id,'打标失败');
-          lastError=label+'：'+error.message;failed++;
-          if(session===state){session.status=lastError;draw();}
-          if(error.kind==='ai_connection'){
-            interrupted=true;
-            connectionError(session,'AI 连接失败',error);
-            break;
-          }
-          if(/HTTP (401|403|404|429)|API 回复|无法取得 API|API 已移除/.test(error.message)){interrupted=true;break;}
+    const shared=new Set(catalog?.common);
+    const membership=names=>Object.fromEntries(names.flatMap(name=>{
+      const tag=catalog.match(name);
+      return tag?[[name,tag.category_name||'']]:[];
+    }));
+    const batch=stream?{upload_id:c.uid,categories,common:membership([...shared]),items:[]}:null;
+    const settings={profile_id:profile.id,expected_base:profile.base,expected_format:profile.format,model,
+      ...(effort?{effort}:{}),compact,rule_id:rule.id,rule_version:rule.version,mode:session.mode};
+    function prepare(row){
+      const id=identity(row), label=row.alias||row.original_name;
+      if(seen.has(id))return;
+      seen.add(id);
+      const attached=c.currentTags(row);
+      const names=attached.map(tag=>tag.name);
+      const payload={title:label.slice(0,300),description:(row.description||'').slice(0,1600),
+        current:names,current_categories:Object.fromEntries(attached.map(tag=>[tag.name,tag.category_name||''])),
+        reuse:session.review.refreshDone&&!session.review.refreshDone.has(id)?'refresh':'auto',
+        completed:session.review.completed.get(id),
+        ...(c.uid?{file:row.file}:{media_id:id,group_id:c.group?.id||row.group_id})};
+      if(batch){
+        // The shared vocabulary and categories travel once, even for large folders.
+        if(catalog&&names.length)
+          payload.tag_categories=membership(catalog.candidates(names).filter(name=>!shared.has(name)));
+        batch.items.push(payload);
+      }else{
+        payload.categories=categories;
+        if(c.uid)payload.upload_id=c.uid;
+        if(catalog){
+          payload.common=catalog.common;
+          payload.vocabulary=catalog.candidates(names);
+          payload.tag_categories=membership(payload.vocabulary);
         }
       }
-    } catch(error) {
-      interrupted=true;
-      lastError=error.message;
-    } finally {
+      return {row,id,label,attached,payload};
+    }
+    function progress({id,label},position){
+      const count=c.uid?(scope==='all'?c.rows.length:scope==='selected'?session.selected.size:1):0;
+      const fraction=count>1?position+' / '+count:'';
+      session.processing=id;session.status='正在处理 '+label+(fraction?' · '+fraction:'')+' · 已完成 '+done;draw();
+      if(c.uid)onTagging?.(true,'正在打标'+(fraction?' · '+fraction:''));
+    }
+    function receive({row,id,label,attached,payload},data){
+      session.waiting?.delete(id);
+      if(data.skipped){
+        skipped++;
+        if(c.uid&&session.review.results.has(id))changed();
+        session.review.results.delete(id);session.review.completed.delete(id);session.review.checks.delete(id);
+        if(workbench)session.review.outcomes.set(id,'没有现有标签');
+        return;
+      }
+      if(data.unchanged){countCheck(session.review.checks.get(id));local++;done++;return;}
+      if(data.reused)local++;
+      else{
+        requests+=data.requests??1;
+        for(const [k,n] of Object.entries(data.usage||{})){
+          totals[k]=(totals[k]||0)+n;reports[k]=(reports[k]||0)+(data.reports?.[k]??1);
+        }
+      }
+      const prior=session.review.results.get(id);
+      const modeled=new Set(data.suggestions.map(s=>s.name));
+      const matches=prior?.model==='采集标签匹配'?prior.suggestions.filter(s=>!modeled.has(s.name)):[];
+      const suggestions=review([...matches,...data.suggestions],catalog,attached);
+      const check=classificationStatus(data.issues,attached,suggestions);
+      session.review.checks.set(id,check);countCheck(check);
+      if(suggestions.length){
+        const entry=reviewEntry(id,label,[profile.name,model,effortLabel(effort),rule.name,compact?'节省用量格式':'完整格式'].join(' · '),suggestions);
+        entry.groupId=payload.group_id;
+        if(workbench){
+          const {id,alias,original_name,media_type,group_id,width,height,missing,rel_path,tags}=row;
+          entry.preview={id,alias,original_name,media_type,group_id,width,height,missing,rel_path,tags};
+        }
+        session.review.results.set(id,entry);
+        session.review.shown??=id;changed();
+      }else if(session.review.results.delete(id)&&c.uid)changed();
+      if(workbench)session.review.outcomes.set(id,suggestions.length?'已审核':'无新建议');
+      if(data.receipt){
+        session.review.completed.set(id,data.receipt);
+        session.review.refreshDone?.add(id);
+      }else session.review.completed.delete(id);
+      done++;
+    }
+    function failure(error,item){
+      if(item){
+        if(workbench)session.review.outcomes.set(item.id,'打标失败');
+        failed++;
+        lastError=item.label+'：'+error.message;
+        if(session===state){session.status=lastError;draw();}
+      }else lastError=error.message;
+      if(error.kind==='ai_connection')connectionError(session,'AI 连接失败',error);
+      interrupted=!item||error.kind==='ai_connection'||/HTTP (401|403|404|429)|API 回复|无法取得 API|API 已移除/.test(error.message);
+      return interrupted;
+    }
+    function finish(){
+      session.waiting=null;session.stream=null;
       session.running=false;session.processing=null;
       const outcome=session.stop?'stopped':interrupted?'interrupted':'finished';
-      session.interrupted=Boolean(session.stop||interrupted||failed);
-      if(!session.interrupted)session.review.refreshDone=null;
-      const counts=[['input','总输入'],['cached','缓存读取'],['written','缓存写入'],['uncached','未命中输入'],['output','总输出'],['reasoning','其中推理']];
-      session.usage=[['成功请求',requests+' 次'],['本地复用',local+' 件']];
-      if(requests){
-        for(const [key,label] of counts){
-          const partial=reports[key]<requests?'（'+reports[key]+'/'+requests+' 次报告）':'';
-          session.usage.push([label,reports[key]?totals[key]+partial:'未报告']);
-        }
-        if(reports.input===requests && reports.output===requests)
-          session.usage.push(['输入与输出合计',String(totals.input+totals.output)]);
-        if(reports.cached===requests && reports.input===requests && totals.input>0 && totals.cached<=totals.input){
-          session.usage.push(['输入缓存命中率',(100*totals.cached/totals.input).toFixed(2)+'%']);
-          if(reports.output===requests)
-            session.usage.push(['命中输入占全部 token',(100*totals.cached/(totals.input+totals.output)).toFixed(2)+'%']);
-        }
-      }
+      const incomplete=Boolean(session.stop||interrupted||failed);
+      session.interrupted=!stream&&incomplete;
+      if(!incomplete)session.review.refreshDone=null;
+      session.usage=stream?[]:usageRows(requests,local,totals,reports);
       session.status=(session.stop?'已停止。':interrupted?'打标中断。':'')+'完成 '+done+' 件'+(failed?'，失败 '+failed+' 件':'')+'。'+
         (skipped?'跳过 '+skipped+' 件没有现有标签的作品。':'')+
         (checks.missing?'未分类且未获建议 '+checks.missing+' 项。':'')+
@@ -488,14 +523,79 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
         (examples.size?'请核对「'+[...examples].join('」「')+'」。':'')+
         (checks.invalid?'已跳过 '+checks.invalid+' 条无效建议或编号。':'')+
         (checks.failed?checks.failed+' 件补查失败，已保留原建议，可重新分析。':'')+lastError;
-      api('/api/logs/event',{phase:'ai.batch',completed:done,failed,outcome,usage:{requests,reused:local,...totals},reports}).catch(()=>{});
+      if(!stream)api('/api/logs/event',{phase:'ai.batch',completed:done,failed,outcome,usage:{requests,reused:local,...totals},reports}).catch(()=>{});
       if(session===state){draw();onTagging?.(false,session.status,Boolean(failed||interrupted));}
     }
+    return {session,c,scope,settings,batch,prepare,progress,receive,failure,finish};
+  }
+  async function run(refresh=false) {
+    const job=beginRun(refresh);
+    if(!job)return;
+    const {session,c,scope}=job;
+    let position=0;
+    try {
+      for await(const row of targets(c,scope,session)) {
+        if(session!==state||session.stop) break;
+        const item=job.prepare(row);
+        if(!item)continue;
+        job.progress(item,++position);
+        try {
+          const data=await api('/api/ai/tag',{...job.settings,...item.payload});
+          if(session!==state)return;
+          job.receive(item,data);
+        }catch(error){
+          if(job.failure(error,item))break;
+        }
+      }
+    }catch(error){job.failure(error);}
+    finally{job.finish();}
+  }
+  async function streamImport(controller,preview=null){
+    const job=beginRun(false,()=>controller.abort(),preview);
+    const {session,c,batch}=job,items=[];
+    try{
+      for(const row of c.rows){
+        if(controller.signal.aborted||(!preview&&state!==session))throw new DOMException('已停止接收','AbortError');
+        items.push(job.prepare(row));
+        if(items.length%200===0)await new Promise(resolve=>setTimeout(resolve,0));
+      }
+    }catch(error){
+      if(preview)throw error;
+      session.stop=controller.signal.aborted;
+      if(!session.stop)job.failure(error);
+      job.finish();
+      throw error;
+    }
+    if(preview)return {settings:job.settings,batch,done:true};
+    let received=0,next=0,closed=false;
+    return {settings:job.settings,batch,
+      progress(){if(!closed)job.progress(items[next],next+1);},
+      receive(index,data){
+        if(closed||state!==session||!items[index])throw new Error('批次作品编号无效或重复。');
+        job.receive(items[index],data);
+        items[index]=null;
+        received++;
+        if(received===items.length)this.finish();
+        else{
+          while(!items[next])next++;
+          draw();
+        }
+      },
+      finish(error,stopped=false){
+        if(closed)return;
+        closed=true;
+        session.stop=stopped;
+        if(error)job.failure(error);
+        job.finish();
+      },
+      get done(){return closed;},
+      get started(){return received>0;}
+    };
   }
   async function accept(all, selected=null) {
     const session=state;
-    if(session.applying||session.running||(!all&&!session.review.results.get(session.review.shown)?.picked.size)) return;
-    const entries=all?[...session.review.results.values()]:[session.review.results.get(session.review.shown)];
+    if(reviewLocked()||(!all&&!session.review.results.get(session.review.shown)?.picked.size)) return;
+    const entries=all?reviewable():[session.review.results.get(session.review.shown)];
     let accepted=0;
     session.applying=true;draw();
     try {
@@ -522,7 +622,7 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
     } finally {session.applying=false;if(state===session){if(accepted){refreshDraft();if(context().uid)changed();}draw();}}
   }
   host.addEventListener('keydown',e=>{
-    if(!e.target.closest('.ai-review-chips') || e.isComposing || e.altKey || locked() || state.running || state.applying) return;
+    if(!e.target.closest('.ai-review-chips') || e.isComposing || e.altKey || locked() || reviewLocked()) return;
     const entry=state.review.results.get(state.review.shown);
     if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='a') {
       for(const s of entry.suggestions) entry.picked.add(s);
@@ -580,7 +680,7 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       return;
     }
     if(!panel||locked()) return;
-    if(e.target.matches('.ai-review-chips') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !state.running && !state.applying){
+    if(e.target.matches('.ai-review-chips') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !reviewLocked()){
       const entry=state.review.results.get(state.review.shown);
       entry.picked.clear();entry.anchor=null;
       syncReviewSelection(panel,entry,false);
@@ -600,8 +700,9 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       } else if(op==='efforts') await loadModels(state.profile);
       else if(op==='run') await run();
       else if(op==='refresh-analysis') await run(true);
+      else if(op==='stop' && state.stream)state.stream();
       else if(op==='stop') {state.stop=true;state.status='等待当前请求结束…';draw();}
-      else if(b.hasAttribute('data-proposal') && entry && !session.running && !session.applying){
+      else if(b.hasAttribute('data-proposal') && entry && !reviewLocked()){
         selectSuggestion(entry,Number(b.dataset.proposal),e);
         syncReviewSelection(panel,entry,false);
       } else if(op==='batch-review') {
@@ -611,15 +712,17 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
             try{await accept(true,picked);}catch(error){session.status=error.message;draw();}
             return;
           }
+          rejected(context().libraryId,picked);
           for(const item of session.review.results.values())for(const s of item.suggestions.slice())if(picked.has(s))discardSuggestion(item,s);
           session.status='已拒绝 '+picked.size+' 项建议。';draw();
         }});
       } else if(op==='accept'||op==='all') await accept(op==='all');
-      else if(op==='reject' && entry?.picked.size && !session.running && !session.applying){
+      else if(op==='reject' && entry?.picked.size && !reviewLocked()){
         const n=entry.picked.size;
+        rejected(context().libraryId,entry.picked);
         for(const s of entry.picked) discardSuggestion(entry,s);
         session.status='已拒绝 '+n+' 项建议。';if(context().uid)changed();draw();
-      } else if(op==='edit' && entry?.picked.size && !session.running && !session.applying){
+      } else if(op==='edit' && entry?.picked.size && !reviewLocked()){
         editSuggestions(entry,{esc,modal,closeModal,hint,tags:context().tags,categories:context().categories,onEdit:(picked,edits)=>{
           if(state!==session || session.review.results.get(entry.id)!==entry) throw new Error('待审核建议已更新，请重新选择。');
           const tags=context().tags;
@@ -636,7 +739,7 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
         }});
       }
       else if(op==='prev'||op==='next'){
-        const ids=[...state.review.results.values()].filter(v=>v.suggestions.length).map(v=>v.id);
+        const ids=reviewable().map(v=>v.id);
         state.review.shown=ids[ids.indexOf(state.review.shown)+(op==='next'?1:-1)];draw();
       }
     } catch(error){
@@ -668,7 +771,7 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
     },
     get configuration(){return state.profile && {profile:state.profile,model:state.model,effort:state.effort,mode:state.mode,
       compact:state.compact,rule:state.rule};},
-    async runImport(configuration){
+    async prepareImport(configuration,controller,estimate){
       const session=state;
       await session.ready;
       if(state!==session)return;
@@ -677,16 +780,16 @@ export function createAIEditor({host, api, esc, modal, closeModal, hint, context
       const profile=session.profiles.find(p=>p.id===configuration.profile.id && p.base===configuration.profile.base && p.format===configuration.profile.format);
       if(!profile)throw new Error(session.status||'AI 连接已变化，请重新选择。');
       if(session.requests.get(profile.id)?.cachedOnly===false)throw new Error('正在读取模型，请稍后重试。');
+      if(estimate)return streamImport(controller,configuration);
       selectModel(profile,configuration.model);
       selectMode(configuration.mode);
       session.effort=configuration.effort;
       session.compact=configuration.compact;
       session.rule=configuration.rule;
       if(session.effort&&!autoEfforts.includes(session.effort)&&!session.levels.includes(session.effort))session.levels.push(session.effort);
-      await run(false,'all');
-      return session.status;
+      return streamImport(controller);
     },
-    stop(){state.stop=true;},
+    get streaming(){return !!state.stream;},
     isSelected:row=>state.selected.has(identity(row)),
     get choosingMembers(){return state.choosing;}, get selectedCount(){return state.selected.size;},
     forget(row){

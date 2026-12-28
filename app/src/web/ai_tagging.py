@@ -48,9 +48,7 @@ def analyze(profile, metadata, jpeg, body, on_fallback, cache, token):
     strategy = profile["strategy"]
     prompts = profile["prompts"]
     tags_only = metadata.get("mode") == "tags_only"
-    attached = metadata["current_categories"]
-    unclassified = {name for name in metadata["current"] if attached.get(name) == ""}
-    classify_first = bool(strategy != "once" and unclassified)
+    unclassified = "" in metadata["current_categories"].values()
     separate = strategy != "once" and not tags_only
     reuse = body.get("reuse")
     caching = reuse in ("auto", "refresh")
@@ -76,83 +74,21 @@ def analyze(profile, metadata, jpeg, body, on_fallback, cache, token):
         reports.update(counts.keys())
         return rows, audit
 
+    def classify_text(data):
+        # Reuse the same text task across images and both tagging modes.
+        def classify():
+            rows, audit = infer(data)
+            return [dict(suggestions=rows, issues=dict(missing=[], uncertain=sorted(audit.get("uncertain", ())),
+                         conflicts=sorted(audit.get("conflicts", ())), invalid=audit.get("invalid", 0)))]
+        if caching:
+            text_key = ai_cache.digest(["tag-text-v2", identity, strategy, prompts["classify"], data])
+            saved, _ = cache.resolve(text_key, reuse == "refresh", classify, validate=valid_result)
+        else:
+            saved = classify()
+        return saved
+
     def predict():
-        invalid = 0
-        conflicts, uncertain = set(), set()
-        moves = {}
-        proposals = []
-
-        def merge(rows, audit):
-            nonlocal invalid
-            invalid += audit.get("invalid", 0)
-            conflicts.update(audit.get("conflicts", ()))
-            uncertain.update(audit.get("uncertain", ()))
-            for row in rows:
-                if row["action"] != "move":
-                    proposals.append(row)
-                    continue
-                name = row["name"]
-                if moves.setdefault(name, row)["category"] != row["category"]:
-                    conflicts.add(name)
-
-        if classify_first:
-            data = metadata if tags_only else text_input(metadata, unclassified)
-            # Reuse the same text task across images and both tagging modes.
-            def classify():
-                rows, audit = infer(data)
-                return [dict(suggestions=rows, issues=dict(missing=[], uncertain=sorted(audit.get("uncertain", ())),
-                             conflicts=sorted(audit.get("conflicts", ())), invalid=audit.get("invalid", 0)))]
-            if caching:
-                text_key = ai_cache.digest(["tag-text-v2", identity, strategy, prompts["classify"], data])
-                saved, _ = cache.resolve(text_key, reuse == "refresh", classify, validate=valid_result)
-            else:
-                saved = classify()
-            merge(saved[0]["suggestions"], saved[0]["issues"])
-
-        if not tags_only or not classify_first:
-            merge(*infer(dict(metadata, separate=True) if separate else metadata, jpeg))
-        replaced = {s["name"] for s in proposals if s["action"] in ("remove", "alias")}
-        conflicts.update(uncertain & moves.keys())
-        conflicts -= replaced
-        needs = unclassified - replaced
-        # A bare vocabulary ID adds a link without naming a category. Only request
-        # classification for known empty targets, never for arbitrary new names.
-        membership = metadata.get("tag_categories", {})
-        added = {s["name"]:s for s in proposals if s["action"] == "add" and s["name"] not in attached
-                 and membership.get(s["name"]) == "" and not s["category"]}
-        needs.update(added)
-        pending = needs - moves.keys() - uncertain - conflicts
-        if strategy == "review":
-            pending.update((uncertain | conflicts) & needs)
-        failed = False
-        if strategy != "once" and pending:
-            try:
-                rows, audit = infer(dict(text_input(metadata, pending), recheck=True))
-            except ValueError:
-                # A secondary failure cannot erase already usable suggestions.
-                failed = True
-            else:
-                for row in rows:
-                    if row["name"] in pending:
-                        moves.pop(row["name"], None)
-                        conflicts.discard(row["name"])
-                        uncertain.discard(row["name"])
-                merge(rows, audit)
-
-        for name, row in moves.items():
-            if name in replaced or name in conflicts:
-                continue
-            if name in added:
-                added[name].pop("fallback", None)
-                added[name].update(category=row["category"], reason=row["reason"])
-            else:
-                proposals.append(row)
-        uncertain = (uncertain & needs) - conflicts
-        issues = dict(invalid=invalid, conflicts=sorted(conflicts), uncertain=sorted(uncertain),
-                      missing=sorted(needs - moves.keys() - uncertain - conflicts))
-        if failed:
-            issues["retry_failed"] = True
-        return [dict(suggestions=proposals, issues=issues)]
+        return review_result(metadata, jpeg, strategy, infer, classify_text)
 
     if caching:
         saved, reused = cache.resolve(key, reuse == "refresh", predict, validate=valid_result,
@@ -163,3 +99,78 @@ def analyze(profile, metadata, jpeg, body, on_fallback, cache, token):
     if caching and not result["issues"].get("retry_failed"):
         result["receipt"] = receipt
     return result
+
+
+def review_result(metadata, jpeg, strategy, infer, classify_text):
+    tags_only = metadata.get("mode") == "tags_only"
+    attached = metadata["current_categories"]
+    unclassified = {name for name in metadata["current"] if attached.get(name) == ""}
+    classify_first = bool(strategy != "once" and unclassified)
+    separate = strategy != "once" and not tags_only
+    invalid = 0
+    conflicts, uncertain = set(), set()
+    moves = {}
+    proposals = []
+
+    def merge(rows, audit):
+        nonlocal invalid
+        invalid += audit.get("invalid", 0)
+        conflicts.update(audit.get("conflicts", ()))
+        uncertain.update(audit.get("uncertain", ()))
+        for row in rows:
+            if row["action"] != "move":
+                proposals.append(row)
+                continue
+            name = row["name"]
+            if moves.setdefault(name, row)["category"] != row["category"]:
+                conflicts.add(name)
+
+    if classify_first:
+        data = metadata if tags_only else text_input(metadata, unclassified)
+        saved = classify_text(data)
+        merge(saved[0]["suggestions"], saved[0]["issues"])
+
+    if not tags_only or not classify_first:
+        merge(*infer(dict(metadata, separate=True) if separate else metadata, jpeg))
+    replaced = {s["name"] for s in proposals if s["action"] in ("remove", "alias")}
+    conflicts.update(uncertain & moves.keys())
+    conflicts -= replaced
+    needs = unclassified - replaced
+    # A bare vocabulary ID adds a link without naming a category. Only request
+    # classification for known empty targets, never for arbitrary new names.
+    membership = metadata.get("tag_categories", {})
+    added = {s["name"]:s for s in proposals if s["action"] == "add" and s["name"] not in attached
+             and membership.get(s["name"]) == "" and not s["category"]}
+    needs.update(added)
+    pending = needs - moves.keys() - uncertain - conflicts
+    if strategy == "review":
+        pending.update((uncertain | conflicts) & needs)
+    failed = False
+    if strategy != "once" and pending:
+        try:
+            rows, audit = infer(dict(text_input(metadata, pending), recheck=True))
+        except ValueError:
+            # A secondary failure cannot erase already usable suggestions.
+            failed = True
+        else:
+            for row in rows:
+                if row["name"] in pending:
+                    moves.pop(row["name"], None)
+                    conflicts.discard(row["name"])
+                    uncertain.discard(row["name"])
+            merge(rows, audit)
+
+    for name, row in moves.items():
+        if name in replaced or name in conflicts:
+            continue
+        if name in added:
+            added[name].pop("fallback", None)
+            added[name].update(category=row["category"], reason=row["reason"])
+        else:
+            proposals.append(row)
+    uncertain = (uncertain & needs) - conflicts
+    issues = dict(invalid=invalid, conflicts=sorted(conflicts), uncertain=sorted(uncertain),
+                  missing=sorted(needs - moves.keys() - uncertain - conflicts))
+    if failed:
+        issues["retry_failed"] = True
+    return [dict(suggestions=proposals, issues=issues)]

@@ -4,7 +4,6 @@ import errno
 import json
 import mimetypes
 import os
-import random
 import re
 import secrets
 import select
@@ -37,7 +36,8 @@ from ..storage_maintenance import StorageMaintenance
 from .editor_service import EditorService
 from .playback import InlinePlayback, SEGMENT_SECONDS
 from . import import_drafts, tool_jobs
-from . import ai_api, ai_cache, ai_rules, ai_tagging
+from .thumb_index import BackgroundIndex
+from . import ai_api, ai_batch, ai_cache, ai_rules, ai_tagging
 from .links import png_image
 from .bridge import CAPTURE_EXTENSION_ORIGIN, websocket
 
@@ -51,17 +51,18 @@ STATIC_ASSETS = {
         app-icon.svg dialog.js import-workspace.js import-tag-review.js app.js style.css
         scrollbars.css workspace.css controls.js management.js groups.js roaming.js playback.js desktop-playback.js
         settings-page.js extension-setup.js source-search.js source-search.css tools.js tools.css
-        workshop.js workshop.css tool-catalog.js phone-ui.js phone-ui.css
+        workshop.js workshop.css board.js board.css tool-flow.js reading.js habits.js organize.js versions.js tool-catalog.js phone-ui.js phone-ui.css
         ai-settings.js ai-rules.js ai-editor.js batch-tag-page.js ai-review.js authors.js
-        authors.css editor.js editor.css links.js media-meta.js button-feedback.js tag-review.html
-        tag-review.css tag-review.js guide.html guide.css guide.js guide-content.js guide-images.js
-        page-keys.js roam-home.js roam-reader.js roam-views.js roam-gallery.js roam-home.css
+        authors.css editor.js quick-tags.js tag-search.js tag-pinyin.js editor.css links.js media-meta.js button-feedback.js tag-review.html
+        tag-review.css tag-review.js tag-activity.js guide.html guide.css guide.js guide-content.js guide-images.js
+        page-keys.js grid-speed.js discovery.js roam-home.js roam-reader.js roam-views.js roam-gallery.js roam-home.css
     """.split()},
 }
 BRIDGE_PORTS = {"web": (8765, 18765), "desktop": (8766, 18766)}
 page_id = ContextVar("library_page", default="")
 MAX_UPLOAD = 8 * 1024 ** 3
 MAX_UPLOAD_BATCHES = 50
+ANDROID_PAGE = re.compile(r"android:[a-f0-9]{64}")
 REVIEW_BUSY = "标签整理正在使用标签库，请先保存或结束整理，再进行此操作。"
 HTTP_LOG_PATH_WORDS = frozenset("""
     ack add ai alias annotations archives author-feed author-profile authors avatar bootstrap bridge
@@ -69,7 +70,7 @@ HTTP_LOG_PATH_WORDS = frozenset("""
     detail diagnostics discard editor error event export extension file finish group groups health icons image
     import inspect items logs maintenance manage media member members models move options pair prepare
     preview profiles rebuild-thumbs redo refresh remove remove-item rename report request restore retry reveal-file
-    roam save scan selection settings setup shutdown similar socket start status storage tag tags task tasks
+    roam discover save scan selection settings setup shutdown similar socket start status storage tag tags task tasks
     source-clip test themes undo upload absent-records
 """.split())
 
@@ -212,6 +213,7 @@ class LibraryService(EditorService):
                                           mutation_lock=self.mutations)
         from ..mobile import MobileAccess
         self.mobile = MobileAccess(self)
+        self.thumb_index = BackgroundIndex(self.db, self.storage.library_gate, self.mutations.locked, self.diagnostics)
 
     def close(self, wait_for_requests=None):
         with self.lock:
@@ -224,6 +226,7 @@ class LibraryService(EditorService):
         self.mobile.close()
         if wait_for_requests is not None:
             wait_for_requests()
+        self.thumb_index.close()
         self.storage.close()
         self.pool.shutdown(wait=True)
         self.network_pool.shutdown(wait=True)
@@ -335,6 +338,7 @@ class LibraryService(EditorService):
         return dict(token=self.token, revision=revision, integrity_ok=self.db.integrity_ok,
                     library_id=self.library_id,
                     stats=self.db.web_stats(), tags=tags, categories=categories,
+                    tool_types={key:info[3] for key, info in tool_jobs.TOOLS.items()},
                     disk_usage=self.storage.usage(),
                     authors=self.db.web_authors(),
                     platforms=[dict(r) for r in self.db.list_platforms()],
@@ -344,13 +348,8 @@ class LibraryService(EditorService):
     def roam_overview(self, seed, previous, older_only):
         recent = self.db.web_media(SearchSpec(collection="recent"), limit=5, available_only=True)
         fresh = {row["id"] for row in recent}
-        older = [row for row in self.db.web_media(SearchSpec(), limit=160, sort="oldest",
-                                                   available_only=True) if row["id"] not in fresh]
-        today = self.db.now_iso()[:10]
-        pool = [row for row in older if row["imported_at"][:10] < today]
-        random.Random(seed).shuffle(pool)
-        pool.sort(key=lambda row: row["id"] in previous)
-        candidates = pool[:24]
+        candidates = self.db.roam_discovery("older", seed, previous, [], None, 50, SearchSpec(),
+                                             SearchSpec(), limit=24, omit=tuple(fresh))
         authors = self.db.authors_by_media([row["id"] for row in candidates])
         tags = {row["id"]: self.db.get_tag_ids_for_media(row["id"]) for row in candidates}
         seen_authors, seen_tags, picked = set(), set(), []
@@ -374,6 +373,29 @@ class LibraryService(EditorService):
                 authors=self.db.list_authors_with_cover(limit=5, with_works=True),
             )
         return result
+
+    def discover(self, body):
+        mode = body.get("mode", "mix")
+        if mode not in ("time", "random", "anniversary", "surprise", "similar", "forgotten", "mix"):
+            raise ValueError("请选择发现方式")
+        seed = body.get("seed", 1)
+        anchor = body.get("anchor")
+        explore = body.get("explore", 50)
+        if type(seed) is not int or type(explore) is not int or not 0 <= explore <= 100:
+            raise ValueError("漫游参数无效")
+        if mode == "similar" and (type(anchor) is not int or not 0 < anchor < 2**63 or not self.db.get_media(anchor)):
+            raise ValueError("请从一件已有作品的详情进入相似延伸")
+        history = body.get("history", [])
+        if (not isinstance(history, list) or len(history) > 300
+                or any(type(i) is not int or not 0 < i < 2**63 for i in history)):
+            raise ValueError("浏览记录无效")
+        previous = ids(body.get("previous", []))
+        if any(i >= 2**63 for i in previous):
+            raise ValueError("漫游记录无效")
+        scope = SearchSpec.from_dict(body.get("scope", {}))
+        filters = SearchSpec.from_dict(body.get("filters", {}))
+        rows = self.db.roam_discovery(mode, seed, previous, history, anchor, explore, scope, filters)
+        return dict(items=self.rows(rows))
 
     def roam_theme_covers(self, tag_ids, collection_ids, summaries=False, rules=()):
         covers = {}
@@ -407,12 +429,32 @@ class LibraryService(EditorService):
                 add_cover('rule:' + rule, SearchSpec(media_type='video') if rule == 'video' else SearchSpec(collection=rule))
         return covers
 
+    def version_cards(self, mids):
+        if not mids or any(mid>=2**63 for mid in mids):
+            raise ValueError("请选择要对比的图片。")
+        cards = []
+        for row in self.db.get_media_many(mids):
+            mid = row["id"]
+            if row["media_type"]!="image":
+                raise ValueError("版本管理仅支持静态图片。")
+            cards.append(dict(id=mid, name=row["alias"] or row["original_name"], original=row["original_name"],
+                              size=row["lossy_size"] or row["file_size"], width=row["width"], height=row["height"],
+                              notes=row["notes"], description=row["description"], favorite=bool(row["favorite"]),
+                              tags=[dict(id=t["id"],name=t["name"],category=t["category_name"]) for t in self.db.get_tags_for_media(mid)],
+                              authors=[a["name"] for a in self.db.get_authors_for_media(mid)],
+                              sources=[link["url"] for link in self.db.get_links("media",mid)]))
+        if len(cards)!=len(mids):
+            raise ValueError("图片已移除，请刷新。")
+        return cards
+
     def detail(self, mid):
         row = self.db.get_media(mid)
         if row is None:
             raise FileNotFoundError("媒体不存在或已移除")
         folder = self.db.group_folder_relative(mid) if row['media_type'] == 'group' else None
-        return {**dict(row), "disk_folder": f"data/{folder}" if folder else None,
+        versions = self.db.version_members(mid) if row["media_type"]=="image" else []
+        return {**dict(row), "history": self.db.media_history(mid), "versions": versions if len(versions)>1 else [], "disk_folder": f"data/{folder}" if folder else None,
+                "marks": self.db.video_marks(mid) if row["media_type"]=="video" else [],
                 "tags": [dict(r) for r in self.db.get_tags_for_media(mid)],
                 "source_context": json.loads(row['source_context']),
                 "authors": self.db.get_authors_for_media(mid),
@@ -475,7 +517,7 @@ class LibraryService(EditorService):
     @staticmethod
     def task_info(task, summary=False):
         info = {k: v for k, v in task.items()
-                if k not in ("cancel", "work", "source_dir", "run_cancelled", "on_cancel")}
+                if k not in ("cancel", "work", "source_dir", "run_cancelled", "on_cancel", "input_task", "trace")}
         if "pixel_pages" in info.get("result", {}):
             info["result"] = {k: v for k, v in info["result"].items() if k != "pixel_pages"}
             info["pixel_count"] = info["result"]["pixel_count"]
@@ -506,6 +548,8 @@ class LibraryService(EditorService):
                         build=BUILD_ID, library_id=self.library_id, runtime_mode=self.runtime_mode, demo=getattr(self, "demo", False))
         if route == "/api/logs":
             return self.diagnostics.snapshot(param("limit", "200"))
+        if route == "/api/tools/selection":
+            return tool_jobs.selection(self.db, [int(v) for v in param("ids").split(",") if v])
         if route == "/api/tools/picker":
             kinds = tool_jobs.TOOLS[param("tool")][3]
             if not kinds:
@@ -576,13 +620,30 @@ class LibraryService(EditorService):
                                      tuple(dict.fromkeys(int(v) for v in param("lead").split(",")[:15] if v)))
         if route == "/api/roam":
             seed = int(param("seed", "0"))
-            previous = {int(value) for value in param("previous").split(",")[:5] if value}
+            previous = [int(value) for value in param("previous").split(",")[:60] if value]
+            if any(i <= 0 or i >= 2**63 for i in previous):
+                raise ValueError("漫游记录无效")
             return self.roam_overview(seed, previous, param("section") == "older")
         if route == "/api/roam/themes":
             tag_ids = dict.fromkeys(int(value) for value in param("tags").split(",")[:12] if value)
             collection_ids = {int(value) for value in param("collections").split(",")[:12] if value}
             return self.roam_theme_covers(tag_ids, collection_ids, param("format") == "summary",
                                           param("rules").split(",")[:3])
+        if route == "/api/boards":
+            bid=int(param("id",0))
+            if not 0<=bid<2**63:
+                raise ValueError("画板编号无效。")
+            return self.db.boards(bid)
+        if route == "/api/reading":
+            return dict(position=self.db.reading_position())
+        if route == "/api/organize":
+            return self.db.organize_page(param("focus","later"),offset)
+        if route == "/api/versions":
+            groups = self.db.version_lists(param("ignored")=="1",offset)
+            labels = {r["id"]:r["alias"] or r["original_name"] for r in self.db.get_media_many(
+                list(dict.fromkeys(mid for group in groups[:12] for mid in group)))}
+            return dict(groups=[[dict(id=mid,name=labels[mid]) for mid in group if mid in labels]
+                                for group in groups[:12]],more=len(groups)>12)
         if route == "/api/detail":
             row = self.detail(int(param("id")))
             if param("roam") == "1" and row["media_type"] == "group":
@@ -642,7 +703,7 @@ class LibraryService(EditorService):
                     files = upload["files"]
                     name = (upload.get("capture") or {}).get("alias") or (files[0].name if files else "")
                     drafts.append(dict(id=uid, name=name, auto_open=upload.get("capture_auto_open", True)))
-                    if upload.get("manual_claim"):
+                    if self.manual_open_only(upload):
                         drafts[-1]["manual"] = True
                     if upload.get("restored"):
                         drafts[-1]["restored"] = True
@@ -720,6 +781,7 @@ class LibraryService(EditorService):
                 self.previous_writer_revision = self.revision
                 self.last_writer = ""
             self.storage.request()
+            self.thumb_index.pending.set()
 
         try:
             self.returned_trash.reconcile(self.db, self.mutations, self.stop_trash_checks, restored)
@@ -730,10 +792,13 @@ class LibraryService(EditorService):
         with self.lock:
             if self.closed or sum(t["status"] in ("queued", "running") for t in self.tasks.values()) >= 16:
                 raise ValueError("后台队列已满，请等待任务结束")
+            protected = {retain_task}
+            protected.update(t.get("input_task") for t in self.tasks.values() if t["status"] in ("queued", "running"))
             while len(self.tasks) >= 100:
-                old = next((key for key, t in self.tasks.items() if key != retain_task and t["status"] not in ("queued", "running")), None)
+                old = next((key for key, t in self.tasks.items()
+                            if key not in protected and t["status"] not in ("queued", "running")), None)
                 if old is None:
-                    break
+                    raise ValueError("任务记录正在使用中，请稍后重试。")
                 shutil.rmtree(self.root / old, ignore_errors=True)
                 if self.tasks[old].get("source_dir"):
                     shutil.rmtree(self.tasks[old]["source_dir"], ignore_errors=True)
@@ -801,6 +866,7 @@ class LibraryService(EditorService):
             # Includes partial imports and files rediscovered by the path scan.
             if task["refresh_library"]:
                 self.storage.request()
+                self.thumb_index.pending.set()
 
     def report_capture_error(self, message):
         with self.lock:
@@ -823,11 +889,17 @@ class LibraryService(EditorService):
             return False
         return not self.reserved_for_desktop(upload, owner)
 
+    @staticmethod
+    def manual_open_only(upload):
+        # All handoffs require a fresh claim before writing. Only deliveries to the
+        # computer may join its active workspace without a separate click per batch.
+        return upload.get("manual_claim") and not upload.get("to_desktop")
+
     def reserved_for_desktop(self, upload, owner):
         # Loopback page headers are capped at 64 characters. Longer identities
         # are assigned internally by the authenticated mobile listener only.
         return bool(upload.get("capture") and self.runtime_mode == "desktop"
-                    and not owner.startswith("desktop-") and not re.fullmatch(r"android:[a-f0-9]{64}", owner))
+                    and not owner.startswith("desktop-") and not ANDROID_PAGE.fullmatch(owner))
 
     def handoff_draft(self, uid):
         with self.lock:
@@ -837,7 +909,8 @@ class LibraryService(EditorService):
                     or not upload["files"] or upload.get("phone_owner")):
                 raise ValueError("请在当前编辑页交接完整的待导入批次")
             upload.pop("editor_page", None)
-            upload.update(pending_capture=True, capture_auto_open=False, manual_claim=True)
+            upload.update(pending_capture=True, capture_auto_open=False, manual_claim=True,
+                          to_desktop=bool(ANDROID_PAGE.fullmatch(page_id.get())))
             return {"pending": True}
 
     def error_message(self, exc):
@@ -919,10 +992,10 @@ class LibraryService(EditorService):
                 raise ValueError(f"最多同时保留 {MAX_UPLOAD_BATCHES} 个待导入批次，请先完成或取消一批")
             uid = uuid.uuid4().hex
             folder = self.drafts.create(uid)
-            self.uploads[uid] = {"root": folder, "files": [], "digests": {}, "state": "uploading"}
+            self.uploads[uid] = {"root": folder, "files": [], "digests": {}, "received_at": {}, "state": "uploading"}
         return {"upload_id": uid}
 
-    def upload_file(self, uid, filename, stream, length):
+    def upload_file(self, uid, filename, stream, length, *, phone_ms=None):
         parts = filename.replace("\\", "/").split("/")
         if len(parts) > 64 or any(not p or p in (".", "..") or paths.sanitize_filename(p) != p
                                  or ":" in p or re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", p, re.I) for p in parts):
@@ -955,6 +1028,7 @@ class LibraryService(EditorService):
                     target.unlink(missing_ok=True)
                     raise
             upload["digests"][target] = digest.hexdigest()
+            upload["received_at"][target] = import_drafts.receipt_time(phone_ms)
             if upload["state"] == "uploading" and importer.media_type_for(target) != "other":
                 import_drafts.record_file(upload, target)
             upload["files"].append(target)
@@ -1027,6 +1101,9 @@ class LibraryService(EditorService):
                     labels = {tid: tags[tid] for tid in affected}
                     return dict(suggestions=suggestions, tags=labels, expected={str(t): versions[str(t)] for t in affected},
                                 usage=profile["token_counts"])
+                if activity:
+                    return ai_batch.analyze(profile, body, self.ai_tag_input, self.ai_fallback,
+                                            self.ai_results, self.token, activity)
                 return self.ai_tag(profile, body)
             profile = self.ai_connections.resolve(body)
             profile["protocol_hints"] = self.ai_protocols
@@ -1102,6 +1179,12 @@ class LibraryService(EditorService):
             self.ai_slots.release()
 
     def ai_tag(self, profile, body):
+        prepared = self.ai_tag_input(body)
+        if prepared is None:
+            return {"suggestions": [], "skipped": True, "usage": {}}
+        return ai_tagging.analyze(profile, *prepared, body, self.ai_fallback, self.ai_results, self.token)
+
+    def ai_tag_input(self, body):
         mode = body.get("mode", "media")
         if mode not in ("media", "tags_only"):
             raise ValueError("未知的打标方式，请重新选择")
@@ -1147,7 +1230,7 @@ class LibraryService(EditorService):
         jpeg = None
         if tags_only:
             if not metadata["current"]:
-                return {"suggestions": [], "skipped": True, "usage": {}}
+                return None
             for name in metadata["current"]:
                 metadata["current_categories"].setdefault(name, "")
         else:
@@ -1164,7 +1247,7 @@ class LibraryService(EditorService):
             if kind in ("image", "animation", "video"):
                 with self.decode_slots:
                     jpeg = self.preview_jpeg(source, kind, 896, representative=True)
-        return ai_tagging.analyze(profile, metadata, jpeg, body, self.ai_fallback, self.ai_results, self.token)
+        return metadata, jpeg
 
     def current_tag_review(self):
         # Caller holds self.lock. A closed browser cannot strand the catalog.
@@ -1190,7 +1273,7 @@ class LibraryService(EditorService):
             if self.owns_review(self.tag_review, review_id):
                 self.tag_review = None
 
-    def post(self, route, body):
+    def post(self, route, body, *, activity=None):
         if route == "/api/mobile":
             return self.mobile.control(body)
         review_id = body.get("review_id")
@@ -1224,6 +1307,8 @@ class LibraryService(EditorService):
             if related:
                 self.tag_writers += 1
         try:
+            if route == "/api/ai/tag" and activity:
+                return self.ai_request(route, body, activity)
             result = self._post(route, body)
             if own_save and body.get("continue_review") is not True:
                 self.end_tag_review(review_id)
@@ -1235,6 +1320,8 @@ class LibraryService(EditorService):
 
     def _post(self, route, body):
         """Queue background operations before taking the shared library write lock."""
+        if route == "/api/roam/discover":
+            return self.discover(body)
         if route.startswith("/api/ai/"):
             return self.ai_request(route, body)
         if route == "/api/storage/retry":
@@ -1269,7 +1356,8 @@ class LibraryService(EditorService):
             with self.lock:
                 uid = body.get("upload_id")
                 upload = self.uploads.get(uid)
-                claimed = bool(upload and self.available_draft(upload, page_id.get(), time.monotonic()))
+                claimed = bool(upload and self.available_draft(upload, page_id.get(), time.monotonic())
+                               and not (body.get("append") and self.manual_open_only(upload)))
                 if claimed:
                     self.check_draft_page(uid, claim=True)
                     upload.pop("pending_capture", None)
@@ -1322,6 +1410,13 @@ class LibraryService(EditorService):
                         authors=self.db.get_author_counts_for_media(mids),
                         items=[self.detail(r["id"]) for r in self.db.get_media_many(mids)])
         if route == "/api/upload/start":
+            if "from_tool" in body:
+                with self.lock:
+                    tid=body["from_tool"]
+                    tool_jobs.output_source(self,tid,None,tool_jobs.MEDIA)
+                    result=self.upload_start()
+                    self.uploads[result["upload_id"]]["trace"]=self.tasks[tid].get("trace")
+                    return result
             return self.upload_start()
         if route == "/api/upload/discard":
             return self._discard_upload(body)
@@ -1696,11 +1791,30 @@ class LibraryService(EditorService):
             return {}
         if route == "/api/group/member":
             return self._edit_group_member(body)
+        if route == "/api/boards":
+            return db.edit_board(body)
+        if route == "/api/reading":
+            db.save_position(body)
+            return dict(position=db.reading_position())
+        if route == "/api/video-mark":
+            return dict(marks=db.edit_video_mark(body))
+        if route == "/api/organize":
+            if body.get("op") not in ("add","done"):
+                raise ValueError("请选择整理操作。")
+            db.queue_media(ids(body.get("ids")),body["op"]=="add")
+            return {}
+        if route == "/api/versions":
+            mids = ids(body.get("ids"))
+            if body.get("op")=="compare":
+                return dict(items=self.version_cards(mids))
+            db.edit_image_versions(body.get("op"),mids,body.get("preferred"))
+            return {}
         if route == "/api/remove":
             return self._remove_media(body)
         if route == "/api/restore":
             mid = db.restore_archive(int(body["id"]))
             self.storage.request()
+            self.thumb_index.pending.set()
             return {"id": mid}
         if route == "/api/collection":
             if body.get("delete"):
@@ -1869,6 +1983,7 @@ class LibraryService(EditorService):
                         self.redo.clear()
         finally:
             self.storage.request()
+            self.thumb_index.pending.set()
         return {}
 
     def _save_settings(self, body):
@@ -2031,6 +2146,9 @@ class LocalServer(ThreadingHTTPServer):
         self.advertised_port = advertised_port
         self.discovery_listener = None
         self.slots = threading.BoundedSemaphore(24)
+        # Leave room for uploads and control requests even when multiple tabs are idle.
+        self.reusable = threading.BoundedSemaphore(8)
+        self.closing = False
         self.bridge_slots = threading.BoundedSemaphore(2)
         super().__init__(address, Handler)
 
@@ -2048,6 +2166,7 @@ class LocalServer(ThreadingHTTPServer):
         self.discovery_listener = listener
 
     def server_close(self):
+        self.closing = True
         if self.discovery_listener is not None:
             self.discovery_listener.shutdown()
             self.discovery_listener.server_close()
@@ -2076,6 +2195,62 @@ class LocalServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True
+    reusable = False
+    served = 0
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            # An idle browser tab can close a pooled socket at any time.
+            pass
+        finally:
+            if self.reusable:
+                self.server.reusable.release()
+
+    def handle_one_request(self):
+        self.protocol_version = "HTTP/1.0"
+        if self.reusable:
+            # On Windows shutting down the socket does not reliably interrupt
+            # readline(). Check buffered/pipelined bytes before waiting for a new GET.
+            self.connection.setblocking(False)
+            buffered = self.rfile.peek(1)
+            deadline = time.monotonic() + 2
+            while not buffered:
+                if self.server.closing or self.server.service.closed or time.monotonic() >= deadline:
+                    self.close_connection = True
+                    return
+                if select.select([self.connection], [], [], .10)[0]:
+                    break
+            self.connection.settimeout(2)
+        super().handle_one_request()
+
+    def parse_request(self):
+        if self.reusable:
+            self.connection.settimeout(30)
+        if not super().parse_request():
+            return False
+        self.served += 1
+        return True
+
+    def send_response(self, code, message=None):
+        # Opt in only for length-delimited, bodyless local reads. The bridge, TLS
+        # phone adapter, Range, uploads and streams retain their original lifecycle.
+        if (isinstance(self.server, LocalServer) and self.command == "GET" and code in (200, 304)
+                and self.request_version == "HTTP/1.1" and self.served < 96
+                and not self.server.closing and not self.server.service.closed
+                and not any(h in self.headers for h in ("Content-Length", "Transfer-Encoding", "Expect", "Range", "Upgrade"))
+                and "close" not in ",".join(self.headers.get_all("Connection", [])).lower()):
+            route = self.path.partition("?")[0]
+            if (route in STATIC_ASSETS or route.startswith("/thumb/")
+                    or route in ("/api/bootstrap", "/api/media", "/api/roam", "/api/roam/items")):
+                if self.reusable or self.server.reusable.acquire(blocking=False):
+                    self.reusable = True
+                    self.close_connection = False
+                    self.protocol_version = "HTTP/1.1"
+        super().send_response(code, message)
+
     def log_message(self, *args):
         pass
 
@@ -2189,7 +2364,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.dispatch(True)
 
-    def stream_tag_review(self, body):
+    def stream_tag_review(self, body, *, imports=False):
         self.send_response(200)
         self.headers_common()
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -2199,6 +2374,10 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
         def emit(kind, value):
+            if imports and (service.closed or select.select([self.connection], [], [], 0)[0]):
+                raise ConnectionAbortedError()
+            if kind == "check":
+                return
             packet = json.dumps({"kind": kind, "value": value}, ensure_ascii=False, separators=(",", ":"))
             self.wfile.write((packet + "\n").encode())
             self.wfile.flush()
@@ -2208,6 +2387,10 @@ class Handler(BaseHTTPRequestHandler):
         started = keep_review = False
         try:
             try:
+                if imports:
+                    result = service.post("/api/ai/tag", body, activity=emit)
+                    emit("result", result)
+                    return
                 service.begin_tag_review(review_id)
                 started = True
                 review = service.ai_request("/api/ai/organize-tags", body, activity=emit)
@@ -2350,6 +2533,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.json({"closed": True})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
                     return
+                if route == "/api/ai/tag/stream":
+                    return self.stream_tag_review(body, imports=True)
                 if route == "/api/ai/organize-tags/stream":
                     return self.stream_tag_review(body)
                 if route == "/api/playback":
@@ -2580,6 +2765,7 @@ class Handler(BaseHTTPRequestHandler):
             while remaining:
                 chunk = source.read(min(1024 * 1024, remaining))
                 if not chunk:
+                    self.close_connection = True
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)

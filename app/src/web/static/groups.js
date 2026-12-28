@@ -2,7 +2,7 @@ import {askConfirmation} from '/dialog.js';
 import {animationAttributes, observeVisibleAnimations} from '/playback.js';
 import {bindDetailDismiss, pagination} from '/controls.js';
 
-export function createGroupBrowser({api, esc, title, size, icon, hint, openMember, editInfo, close, changed, fail}) {
+export function createGroupBrowser({reading,api, esc, title, size, icon, hint, openMember, editInfo, close, changed, fail, share}) {
   const dialog = document.createElement("dialog");
   dialog.id = "group-browser";
   dialog.className = "group-browser";
@@ -21,7 +21,8 @@ export function createGroupBrowser({api, esc, title, size, icon, hint, openMembe
 
   function toolbar() {
     const summary = row.group;
-    return `<header class="group-toolbar"><strong>${esc(title(row))}</strong><span class="muted">${summary.member_count} 项 · ${size(summary.total_size)}</span><span class="toolbar-spacer"></span>${button("组信息", "info")}${button("关闭组", "close")}</header>
+    const send = share && row.member_count ? button("分享整组 ZIP", "share") : "";
+    return `<header class="group-toolbar"><strong>${esc(title(row))}</strong><span class="muted">${summary.member_count} 项 · ${size(summary.total_size)}</span><span class="toolbar-spacer"></span>${send}${row.member_count?button("保存接续位置","checkpoint")+hint("保存接续位置","sharedReading","记住当前可见成员。已配对设备可在漫游首页继续。"):""}${button("组信息", "info")}${button("关闭组", "close")}</header>
       <div class="group-toolbar group-modes" role="group" aria-label="组浏览方式">${[["vertical", "下拉阅读"], ["double", "双页阅读"], ["list", "成员列表"]].map(([value, label]) => `<button type="button" class="button ${mode === value ? "primary" : ""}" data-group-mode="${value}" ${value !== "list" && !summary.can_read ? 'disabled title="阅读模式支持由图片、动图组成的组"' : ""}>${label}</button>`).join("")}<span class="toolbar-spacer"></span>${mode !== "list" ? `${button("－", "zoom-out", 'aria-label="缩小"')}<output id="reader-zoom">${Math.round(zoomByMode[mode] * 100)}%</output>${button("＋", "zoom-in", 'aria-label="放大"')}${button("适合宽度", "zoom-reset")}` : ""}</div>`;
   }
 
@@ -61,6 +62,20 @@ export function createGroupBrowser({api, esc, title, size, icon, hint, openMembe
     applyZoom();
     dialog.querySelector(".reading-content")?.focus({preventScroll: true});
     if (preserveScroll) dialog.querySelector(".group-content").scrollTop = scrollTop;
+    const area=dialog.querySelector('.group-content');
+    area.onscroll=()=>remember(false);
+    remember(false);
+  }
+
+  function remember(manual){
+    const area=dialog.querySelector('.group-content');
+    if(!area||!dialog.open)return;
+    const top=area.getBoundingClientRect().top+8;
+    const item=[...area.querySelectorAll('[data-group-member]')].find(n=>n.getBoundingClientRect().bottom>top);
+    if(!item)return;
+    const data={id:row.id,member:Number(item.dataset.groupMember),mode};
+    if(manual)reading.publish(data);
+    else reading.remember(data);
   }
 
   function applyZoom() {
@@ -96,6 +111,12 @@ export function createGroupBrowser({api, esc, title, size, icon, hint, openMembe
         return;
       }
       switch (node.dataset.groupAction) {
+        case "checkpoint":
+          remember(true);
+          break;
+        case "share":
+          await share(row);
+          break;
         case "close":
           close();
           break;
@@ -174,13 +195,17 @@ export function createGroupBrowser({api, esc, title, size, icon, hint, openMembe
     }
   }, {passive: false});
   return {
-    async open(next, {resume = false} = {}) {
+    async open(next, {resume = false,point=null} = {}) {
       const continuing = row?.id === next.id && (dialog.open || resume);
       if (!continuing) {
         mode = "vertical";
         offset = 0;
         zoomByMode = {...defaultZoom};
         evenPageOnLeft = false;
+      }
+      if(point?.member){
+        mode=point.mode;offset=point.offset;
+        evenPageOnLeft=mode==='double'&&offset%2===1;
       }
       row = next;
       if (!row.group.can_read) mode = "list";

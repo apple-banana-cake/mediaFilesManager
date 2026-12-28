@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 import zipfile
+from datetime import datetime
 from unittest.mock import patch
 
 from PIL import Image
@@ -91,6 +92,33 @@ class PhoneTests(unittest.TestCase):
             apk.writestr("assets/release.json", json.dumps(dict(code=code,version="1.4",package=package)))
             apk.writestr("AndroidManifest.xml",b"fixture")
         return target
+
+    def test_phone_tag_review_activity_stays_on_authenticated_stream(self):
+        self.pair()
+        tid=self.db.get_or_create_tag("雪景")
+        profile=self.service.ai_connections.change(dict(name="测试",format="responses",
+            base="http://localhost:11434/v1",model="local"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=profile),True)
+        path="/api/ai/organize-tags/stream"
+        query=dict(profile_id=profile,ids=[tid],reuse="auto")
+        reply=dict(model="deepseek-flash",status="completed",output=[
+            dict(type="reasoning",content=[dict(type="reasoning_text",text="核对名称")],encrypted_content="hidden"),
+            dict(type="web_search_call",action=dict(query="雪景",signature="hidden"),status="completed"),
+            dict(type="message",content=[dict(type="output_text",text='{"suggestions":[]}')])])
+        with patch("src.web.ai_api.request",return_value=reply) as model:
+            self.request(path,query,status=403,auth=False)
+            model.assert_not_called()
+            stream=self.request(path,query)
+            self.assertNotIn(b"hidden",stream)
+            events={e["kind"]:e["value"] for e in map(json.loads,stream.splitlines())}
+            self.assertEqual(events["model"],"deepseek-flash")
+            self.assertEqual(events["reasoning"],"核对名称")
+            self.assertIn("雪景",events["tool_detail"]["arguments"])
+            self.assertEqual(events["result"]["suggestions"],[])
+            cached=self.request(path,query)
+            self.assertNotIn(b"tool_detail",cached)
+            self.assertNotIn(b"reasoning",cached)
+            model.assert_called_once()
 
     def test_paired_android_update_checks_current_package_and_revocation(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(paths,"BASE_DIR",Path(tmp)):
@@ -183,6 +211,44 @@ class PhoneTests(unittest.TestCase):
         self.request("/api/editor/handoff", remote)
         self.assertTrue(self.service.uploads[uid]["pending_capture"])
 
+    def test_multiple_phone_transfers_keep_independent_claims_and_receipts(self):
+        self.pair()
+        token=page_id.set("desktop-receiving")
+        self.addCleanup(page_id.reset,token)
+        def transfer(number):
+            batch=self.request("/api/upload/start",{})
+            uid=batch["upload_id"]
+            self.addCleanup(self.service.release_upload,uid)
+            image=io.BytesIO()
+            Image.new("RGB",(32,32),(number*40,135,205)).save(image,"PNG")
+            self.request("/api/upload/file?id="+uid+"&name=photo.png",image.getvalue())
+            body=dict(**batch,client_id=f"{number:032x}",count=1,
+                      draft=dict(items=[dict(file="photo.png",alias=f"批次{number}",tags=[])]))
+            self.assertTrue(self.request("/api/phone/transfer",body)["pending"])
+            return uid
+        first,second=transfer(1),transfer(2)
+        retry=transfer(2)
+        self.assertNotIn(retry,self.service.uploads)
+        pending=self.service.get("/api/capture/status",{})["drafts"]
+        self.assertEqual([entry["id"] for entry in pending],[first,second])
+        self.assertTrue(all(not entry["auto_open"] and not entry.get("manual") for entry in pending))
+        self.assertTrue(all("editor_page" not in self.service.uploads[uid] for uid in (first,second)))
+        with self.assertRaisesRegex(ValueError,"交接"):
+            self.service.post("/api/editor/draft",dict(upload_id=second,items=[dict(file="photo.png")]))
+        self.assertTrue(self.service.post("/api/capture/ack",dict(upload_id=first))["claimed"])
+        # Another device can claim a pending batch between a desktop poll and its acknowledgement.
+        remote=dict(upload_id="pc-"+second)
+        self.assertEqual(self.request("/api/editor/upload",remote)["draft"]["items"][0]["alias"],"批次2")
+        append=dict(upload_id=second,append=True)
+        self.assertFalse(self.service.post("/api/capture/ack",append)["claimed"])
+        self.request("/api/editor/handoff",remote)
+        self.assertTrue(self.service.post("/api/capture/ack",append)["claimed"])
+        self.assertTrue(all(item["busy"] for item in self.request("/api/phone/drafts")["drafts"]))
+        self.service.post("/api/editor/handoff",dict(upload_id=second))
+        self.assertFalse(self.service.post("/api/capture/ack",append)["claimed"])
+        self.assertEqual(self.request("/api/editor/upload",remote)["draft"]["items"][0]["alias"],"批次2")
+        self.assertEqual(self.request("/api/media")["total"],0)
+
     def test_bidirectional_handoff_lease_preview_and_confirm(self):
         self.pair()
         batch = self.request("/api/upload/start", {})
@@ -190,7 +256,9 @@ class PhoneTests(unittest.TestCase):
         remote = dict(upload_id="pc-" + uid)
         data = io.BytesIO()
         Image.new("RGB", (24,32), "green").save(data, "PNG")
-        self.request("/api/upload/file?id="+uid+"&name=demo.png",data.getvalue())
+        staged = datetime(2021, 6, 1, 11, 30, 29, 123000)
+        self.request("/api/upload/file?id="+uid+"&name=demo.png",data.getvalue(),
+                     **{"X-MFM-Received-Ms": str(round(staged.timestamp() * 1000))})
         client = dict(client_id="b"*32)
         self.assertFalse(self.request("/api/phone/receipt",client)["pending"])
         self.assertEqual(self.request("/api/phone/drafts")["drafts"], [])
@@ -217,6 +285,22 @@ class PhoneTests(unittest.TestCase):
             self.service.post("/api/editor/draft",dict(**batch,items=[row]))
         self.assertEqual(self.request("/api/editor/upload",remote)["draft"]["items"][0],row)
         self.assertEqual(self.request(path),data.getvalue())
+        tagging="/api/ai/tag/stream"
+        profile=self.service.ai_connections.change(dict(name="Local",format="responses",base="http://localhost:11434/v1",model="v"))["id"]
+        self.addCleanup(self.service.ai_connections.change,dict(id=profile),True)
+        query=dict(profile_id=profile,batches=[dict(**remote,items=[dict(file="demo.png")])])
+        with patch("src.web.ai_api.request",return_value={"output":[{"content":[{"type":"output_text",
+                   "text":'{"item":1,"suggestions":[]}'}]}]}) as model:
+            events=[json.loads(line) for line in self.request(tagging,query).splitlines()]
+            self.assertEqual(events[-1]["kind"],"result",events)
+            model.assert_called_once()
+            rules = model.call_args.args[2]["input"][0]["content"]
+            self.assertIn("不创建或使用 artist", rules)
+            self.assertIn("优先用简短的中文名", rules)
+            self.assertIn("不再细分", rules)
+            self.request(tagging,dict(query,batches=[dict(upload_id=uid,items=[row])]),400)
+            self.request(tagging,dict(query,batches=query["batches"]+[dict(upload_id="pc-"+"0"*32,items=[row])]),403)
+            model.assert_called_once()
         self.assertEqual(self.request(path,status=206,Range="bytes=4-8"),data.getvalue()[4:9])
         self.request("/staged/pc-"+uid+"/other.png",status=403)
         self.service.uploads[uid]["last_seen"]-=125
@@ -226,6 +310,7 @@ class PhoneTests(unittest.TestCase):
         row["alias"]="手机改名"
         self.request("/api/editor/draft",dict(**remote,items=[row]))
         self.request("/api/editor/handoff",remote)
+        self.request(tagging,query,403)
         self.request(path,status=403)
         self.request("/api/editor/save",dict(**remote,items=[row]),400)
         self.assertEqual(self.request("/api/media")["total"],0)
@@ -235,6 +320,7 @@ class PhoneTests(unittest.TestCase):
         with patch.object(self.service,"refresh_icons"):
             result = self.task(self.request("/api/editor/save",dict(**remote,items=[row])))
         self.assertEqual(len(result["imported"]),1)
+        self.assertEqual(self.db.get_media(result["imported"][0])["imported_at"], staged.isoformat(timespec="milliseconds"))
         self.assertEqual(self.request("/api/phone/drafts")["drafts"],[])
 
     def test_offline_pages_and_selection(self):
@@ -261,16 +347,36 @@ class PhoneTests(unittest.TestCase):
         spec.loader.exec_module(apk)
         jdk = apk.locate("JAVA_HOME", "jdk") / "bin"
         platform = apk.locate("MFM_PLATFORM", "platform") / "android.jar"
+        ids,originals=[],[]
+        for ext,color in (("jpg","red"),("png","blue")):
+            src=paths.MEDIA_DIR/("private-name."+ext)
+            Image.new("RGB",(80,40),color).save(src)
+            originals.append(src.read_bytes())
+            ids.append(self.db.insert_media(src.name,paths.to_rel(src),src.name,"image",src.stat().st_size))
+        gid=self.db.create_group("private-group",ids[::-1])
+        self.pair()
+        page=self.request(f"/api/members?id={gid}&limit=60&offset=0")
+        self.assertEqual([row["id"] for row in page["items"]],ids[::-1])
+        self.assertEqual((page["total"],page["offset"]),(2,0))
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([jdk / ("javac" + apk.EXE), "-encoding", "UTF-8", "-classpath", platform,
                             "-d", tmp, root / "android/src/cn/mfm/library/Connection.java",
+                            root / "android/src/cn/mfm/library/ShareFiles.java",
                             root / "testProject/PhoneTransport.java"], check=True)
             with patch.object(paths,"BASE_DIR",Path(tmp)):
                 package=self.release(Path(tmp)).read_bytes()
                 subprocess.run([jdk / ("java" + apk.EXE), "-classpath", tmp + os.pathsep + str(platform),
                                 "cn.mfm.library.PhoneTransport", "127.0.0.1:" + str(self.access.listener.server_port),
-                                self.access.pin,hashlib.sha256(package).hexdigest(),str(len(package))],
+                                self.access.pin,hashlib.sha256(package).hexdigest(),str(len(package)),
+                                tmp, *[str(row["id"]) for row in page["items"]]],
                                input=self.control("pair")["code"] + "\n", text=True, check=True, timeout=30)
+            files=list((Path(tmp)/'shares').iterdir())
+            self.assertCountEqual([file.suffix for file in files],['.png','.zip'])
+            self.assertEqual(next(file for file in files if file.suffix=='.png').read_bytes(),originals[1])
+            with zipfile.ZipFile(next(file for file in files if file.suffix=='.zip')) as archive:
+                self.assertEqual(archive.namelist(),['000001.png','000002.jpg'])
+                self.assertEqual([archive.read(entry) for entry in archive.infolist()],originals[::-1])
+                self.assertFalse(archive.comment or any(entry.comment or entry.extra for entry in archive.infolist()))
 
     def test_smart_storage_offline_manifest_and_ranges(self):
         from src import settings
@@ -296,6 +402,19 @@ class PhoneTests(unittest.TestCase):
     def test_separate_authority(self):
         self.pair()
         self.assertIn("comparable_images", self.request("/api/similar"))
+        self.assertEqual(self.request("/api/versions")["groups"], [])
+        self.assertEqual(self.request("/api/organize")["items"], [])
+        self.request("/api/organize", dict(op="add",ids=[999]),400)
+        self.assertIsNone(self.request("/api/reading")["position"])
+        board=self.request("/api/boards",dict(name="手机灵感",cards=[dict(type="note",text="本地便签")]))["board"]
+        self.assertEqual(self.db.boards()["board"]["id"],board["id"])
+        self.assertIsNone(self.request("/api/boards",dict(board,delete=True))["board"])
+        self.request("/api/reading",dict(id=999),400)
+        self.request("/api/video-mark",dict(media_id=999,seconds=1),400)
+        self.request("/api/upload/start", {"from_tool":"not-mine"},403)
+        self.request("/api/versions", {"op":"ignore","ids":[1,2]}, 400)
+        self.assertEqual(self.request("/api/roam/discover", {"mode":"random"}), {"items":[]})
+        self.request("/api/roam/discover", {"mode":"similar"}, 400)
         self.request("/api/storage/pixels?review=1", status=403)
         self.assertEqual(self.request("/api/tools/picker?tool=lookup")["total"], 0)
         self.request("/api/tools/page?id=abc", status=403)
@@ -320,6 +439,23 @@ class PhoneTests(unittest.TestCase):
         self.request("/api/upload/discard", other, 403)
         self.service.release_upload(other["upload_id"])
 
+    def test_phone_batch_similarity(self):
+        import random
+        self.pair()
+        rng = random.Random(96)
+        ids = []
+        for i in range(521):
+            name = f"sim-{i}.jpg"
+            value = i if i < 2 else rng.getrandbits(64)
+            ids.append(self.db.insert_media(name, "media/"+name, name, "image", phash=f"{value:016x}"))
+        task = self.request("/api/similar", {"threshold": 8})
+        self.task(task)
+        page = self.request("/api/similar?id="+task["task_id"])
+        self.assertEqual([r["id"] for r in page["groups"][0]["items"]], ids[:2])
+        picks = self.request("/api/roam/discover", dict(mode="forgotten", history=ids[:300], previous=ids[300:360]))
+        self.assertEqual(len(picks["items"]), 12)
+        self.assertTrue(all(item["id"] in ids[360:] for item in picks["items"]))
+
     def test_phone_tools_and_device_isolation(self):
         self.pair()
         other = self.token
@@ -334,8 +470,8 @@ class PhoneTests(unittest.TestCase):
         mid = self.db.insert_media(src.name, paths.to_rel(src), src.name, "image", len(image), 40, 80)
         self.assertEqual(self.request("/api/tools/picker?tool=compare")["items"][0]["id"], mid)
 
-        def submit(tool, inputs, raw=b"", status=200):
-            header = json.dumps(dict(tool=tool, inputs=inputs)).encode()
+        def submit(tool, inputs, raw=b"", status=200, **options):
+            header = json.dumps(dict(tool=tool, inputs=inputs, options=options)).encode()
             return self.request("/api/tools/run", len(header).to_bytes(4, "big") + header + raw, status,
                                 **{"Content-Type": "application/octet-stream"})
 
@@ -346,8 +482,15 @@ class PhoneTests(unittest.TestCase):
         for path in result["views"]:
             self.assertTrue(self.request(path).startswith(b"\x89PNG"))
         tid = ticket["task_id"]
+        self.assertEqual(self.request(f"/api/tools/selection?ids={mid}")["items"][0]["id"],mid)
+        continued=self.task(submit("crop",[dict(result=tid)]))
+        self.assertEqual(continued["output_kind"],"image")
         self.request(f"/download/{tid}/page-0.json", status=403)
         self.request("/api/source-clip", {"id":mid}, 404)
+        from src import importer
+        importer.generate_thumbnail(src, "image", mid)
+        for ticket in (submit("colors", [], color="#34a897"), submit("visual", [], query="冷色")):
+            self.assertEqual(self.task(ticket)["count"], 1)
         analog = submit("audit", [])
         self.task(analog)
         pixels = self.request("/api/storage/pixels", {})
@@ -359,6 +502,7 @@ class PhoneTests(unittest.TestCase):
         self.request(review, status=403)
         self.request("/api/tools/page?id="+analog["task_id"], status=403)
         self.request("/api/phone/tool-copy", {"id":tid}, 403)
+        submit("crop",[dict(result=tid)],status=400)
         self.request("/api/task/cancel", {"id":tid}, 403)
         self.assertNotIn("result", self.request("/api/tasks?id="+tid)["items"][0])
         for path in result["views"]:
@@ -382,6 +526,7 @@ class PhoneTests(unittest.TestCase):
 
     def test_confirmed_group_import_ranges_and_preservation(self):
         self.pair()
+        staged = datetime(2022, 8, 1, 17, 30, 1)
         pictures = {}
         for i in range(2):
             data = io.BytesIO()
@@ -394,7 +539,8 @@ class PhoneTests(unittest.TestCase):
             self.request(route + "../a.png", b"data", 400)
             self.request(route + "test.txt", b"data", 400)
             for name, data in pictures.items():
-                self.assertEqual(self.request(route + name, data)["received"], len(data))
+                stamp = str(int(staged.timestamp() * 1000)) if name == "demo0.png" else "9999999999999"
+                self.assertEqual(self.request(route + name, data, **{"X-MFM-Received-Ms": stamp})["received"], len(data))
             return batch
 
         batch = submit()
@@ -405,6 +551,10 @@ class PhoneTests(unittest.TestCase):
             mids = result["imported"]
             self.assertEqual(len(mids), 2)
             gid = result["group_id"]
+            self.assertEqual(self.db.get_media(mids[0])["imported_at"], staged.isoformat(timespec="milliseconds"))
+            last = self.db.get_media(mids[1])["imported_at"]
+            self.assertLessEqual(datetime.fromisoformat(last), datetime.now())
+            self.assertEqual(self.db.get_media(gid)["imported_at"], last)
             self.assertEqual(self.request("/api/members?id="+str(gid))["total"],2)
             self.assertEqual(self.request("/media/"+str(mids[0]), status=206, Range="bytes=2-8"), pictures["demo0.png"][2:9])
             self.assertTrue(self.request("/thumb/"+str(mids[0])))

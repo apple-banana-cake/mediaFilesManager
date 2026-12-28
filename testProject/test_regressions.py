@@ -105,6 +105,27 @@ class RegressionTests(unittest.TestCase):
         cancelled = threading.Event()
         self.assertEqual(find_groups(rows, 16, lambda *_: cancelled.set(), cancelled), [])
 
+    def test_similar_blocks_keep_chains_order_fallback_and_cancellation(self):
+        import random
+        import threading
+        from src import similar
+        rng = random.Random(31071)
+        hashes = [rng.getrandbits(64) for _ in range(730)]
+        # Each link is eight bits apart. The end points are farther apart.
+        hashes[49] = hashes[0] ^ 255
+        hashes[621] = hashes[49] ^ (255 << 24)
+        hashes.append(hashes[0])
+        rows = [dict(id=i, phash=f"{value:016x}") for i, value in enumerate(hashes)]
+        for threshold in (8, 10, 16):
+            with patch.dict("sys.modules", {"numpy": None}):
+                expected = similar.find_groups(rows, threshold)
+            self.assertTrue(expected)
+            self.assertEqual(similar.find_groups(rows, threshold), expected)
+        cancel = threading.Event()
+        self.assertEqual(similar.find_groups(rows, 10, lambda *_: cancel.set(), cancel), [])
+        dense = [dict(id=i, phash=f"{i:016x}") for i in range(600)]
+        self.assertEqual(similar.find_groups(dense, 16), [dense])
+
     def test_animation_import_filter_thumbnail_and_group_reading(self):
         from PIL import Image
         from src.importer import import_files, thumbnail_path

@@ -2,6 +2,7 @@ package cn.mfm.library;
 
 import android.app.*;
 import android.content.*;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.*;
@@ -21,6 +22,7 @@ public final class MainActivity extends Activity {
     private View video;
     private WebChromeClient.CustomViewCallback fullCallback;
     private final ExecutorService files=Executors.newSingleThreadExecutor();
+    private AlertDialog preparing;
     private String download;
     private byte[] sample;
     private ValueCallback<Uri[]> toolPicker;
@@ -56,6 +58,9 @@ public final class MainActivity extends Activity {
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
         settings.setUserAgentString(settings.getUserAgentString()+" MediaFilesManagerAndroid/1");
         view.setWebChromeClient(new WebChromeClient(){
+            // Do not stretch WebView's placeholder icon while the actual poster is fetched.
+            private final Bitmap blank=Bitmap.createBitmap(1,1,Bitmap.Config.ARGB_8888);
+            @Override public Bitmap getDefaultVideoPoster() { return blank; }
             @Override public boolean onShowFileChooser(WebView web,ValueCallback<Uri[]> callback,
                                                         FileChooserParams params) {
                 if (toolPicker!=null || local==null || web.getUrl()==null ||
@@ -101,6 +106,7 @@ public final class MainActivity extends Activity {
         view.setDownloadListener((url,agent,disposition,mime,size)->export(url,disposition));
         files.execute(()->{
             try {
+                ShareFiles.prune(getCacheDir());
                 LocalWeb web=new LocalWeb(this);
                 runOnUiThread(()->{
                     if (isDestroyed()) { try {web.close();} catch (IOException ignored) {} return; }
@@ -145,6 +151,46 @@ public final class MainActivity extends Activity {
     }
     private void notifyUser(String text) {
         runOnUiThread(()->Toast.makeText(this,text,Toast.LENGTH_LONG).show());
+    }
+    void share(long id,int count,Connection.Peer peer) {
+        runOnUiThread(()->{
+            if (isFinishing() || isDestroyed() || preparing!=null) return;
+            AlertDialog dialog=new AlertDialog.Builder(this)
+                .setMessage(count>0 ? "正在准备整组 ZIP…" : "正在准备分享…")
+                .setNegativeButton("取消",(d,which)->d.cancel()).show();
+            preparing=dialog;
+            Future<?> task=files.submit(()->{
+                try {
+                    ShareFiles cache=new ShareFiles(getCacheDir());
+                    File result;
+                    if (peer==null) result=cache.offline(local.offline.media(id),local.offline.mime(id));
+                    else if (count==0) result=cache.single(peer,id);
+                    else result=cache.group(peer,()->ShareFiles.members(peer,id,count),index->
+                        runOnUiThread(()->{
+                            if (dialog.isShowing()) dialog.setMessage("正在打包 "+index+" / "+count);
+                        }));
+                    runOnUiThread(()->{
+                        if (!dialog.isShowing() || isDestroyed() || isFinishing()) { result.delete(); return; }
+                        dialog.dismiss();
+                        try { startActivity(ShareProvider.chooser(result)); }
+                        catch (ActivityNotFoundException | SecurityException e) {
+                            result.delete();
+                            notifyUser("无法打开系统分享面板");
+                        }
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(()->{
+                        if (!dialog.isShowing()) return;
+                        dialog.dismiss();
+                        if (e instanceof ShareFiles.LowSpace) notifyUser("手机空间不足，无法准备分享");
+                        else if (peer==null) notifyUser("离线副本不可用，请重新同步");
+                        else notifyUser(count>0 ? "未能打包整组，请检查连接和组成员后重试" : "分享失败，请检查连接和媒体是否可用");
+                    });
+                }
+            });
+            dialog.setOnCancelListener(d->task.cancel(true));
+            dialog.setOnDismissListener(d->preparing=null);
+        });
     }
     void requestInstallAccess() {
         runOnUiThread(()->{
@@ -295,6 +341,7 @@ public final class MainActivity extends Activity {
     @Override protected void onPause() { view.onPause(); super.onPause(); }
     @Override protected void onResume() { super.onResume();view.onResume(); }
     @Override protected void onDestroy() {
+        if (preparing!=null) preparing.cancel();
         if (toolPicker!=null) toolPicker.onReceiveValue(null);
         files.shutdownNow();
         try { if (local!=null) local.close(); } catch (IOException ignored) {}

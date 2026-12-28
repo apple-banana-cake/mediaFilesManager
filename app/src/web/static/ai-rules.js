@@ -75,7 +75,8 @@ export function bindRuleSettings(panel, {api, hint, modal, closeModal}) {
     }
     function stages(){
       const once=strategy.value==='once';
-      const choices=[[once?'single':'media','分析作品'],['classify','文字分类'],...(!once?[['recheck','补查']]:[]),['organize','标签页整理']];
+      const choices=[[once?'single':'media','分析作品'],['classify','文字分类'],...(!once?[['recheck','补查']]:[]),['organize','标签页整理'],
+        ['batch_media','导入批次 · 分析作品'],['batch_tags','导入批次 · 仅整理标签']];
       stage.replaceChildren(...choices.map(([id,label])=>new Option(label,id)));
       invalidate();
     }

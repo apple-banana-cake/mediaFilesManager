@@ -36,3 +36,24 @@ export async function readResponse(response) {
   }
   return data;
 }
+
+export async function consumeEvents(response,receive){
+  if(!response.ok)await readResponse(response);
+  const reader=response.body.getReader(),decoder=new TextDecoder();
+  const fragments=[];
+  try{
+    for(;;){
+      const {value,done}=await reader.read();
+      const lines=decoder.decode(value,{stream:!done}).split('\n');
+      const tail=lines.pop();
+      for(const line of lines){
+        fragments.push(line);
+        const packet=fragments.join('');
+        fragments.length=0;
+        if(packet)receive(JSON.parse(packet));
+      }
+      if(tail)fragments.push(tail);
+      if(done)break;
+    }
+  }finally{reader.releaseLock();}
+}

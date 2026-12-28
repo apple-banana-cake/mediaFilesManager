@@ -15,10 +15,29 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from PIL import Image
 from src import paths
-from src.web import ai_api
+from src.web import ai_api, ai_rules
 
 
 class APIFormats(unittest.TestCase):
+    def test_builtin_tag_rules_cover_both_formats_and_all_stages(self):
+        for clause in ("不添加署名或账号标签", "不创建或使用 artist", "优先用简短的中文名",
+                       "英文名更常见", "不适合公开展示时，用英文", "一个常用标签能概括的内容只标一次",
+                       "不要把含义相近但有区别的旧标签合并"):
+            self.assertIn(clause, ai_rules.NAMING_RULES)
+        for key, mode in ai_rules.BUILTINS.items():
+            for compact in (True, False):
+                prompts = ai_rules.prompts(mode, compact)
+                for stage, rules in prompts.items():
+                    with self.subTest(mode=key, compact=compact, stage=stage):
+                        self.assertNotIn("copyright、artist", rules)
+                        self.assertNotIn("角色、出处、画师", rules)
+                        if stage in ("classify", "recheck", "batch_tags"):
+                            self.assertIn("不使用 artist", rules)
+                            self.assertIn("未分类的署名列入 uncertain", rules)
+                            self.assertNotIn(ai_rules.NAMING_RULES, rules)
+                        else:
+                            self.assertIn(ai_rules.NAMING_RULES, rules)
+
     def test_result_cache_reopens_evicts_and_coalesces(self):
         from src.db import AITagCache
         def row(name):
@@ -195,6 +214,18 @@ class APIFormats(unittest.TestCase):
                 if fmt=="anthropic":
                     self.assertEqual(body["messages"][0]["content"][0]["cache_control"],{"type":"ephemeral"})
 
+                send.reset_mock()
+                ai_api.generate(dict(format=fmt,model="m"), "", prefix="rules",
+                                turns=[("first", b"image"), ("second", b"other")])
+                send.assert_called_once()
+                body=send.call_args.args[2]
+                turns=body.get("messages") or body.get("contents") or body.get("input")
+                self.assertIn("first",json.dumps(turns[-2]))
+                self.assertIn("second",json.dumps(turns[-1]))
+                self.assertIn("aW1hZ2U=",json.dumps(turns[-2]))
+                self.assertIn("b3RoZXI=",json.dumps(turns[-1]))
+                self.assertEqual(json.dumps(body).count("rules"),1)
+
     def test_provider_usage_keeps_missing_fields_distinct_from_zero(self):
         normalize=ai_api.ai_cache.token_usage
         self.assertEqual(normalize("chat",{}),{})
@@ -247,18 +278,18 @@ class APIFormats(unittest.TestCase):
                 {"type":"response.output_text.delta","delta":"文字"},
                 {"type":"response.completed"}],
             "chat": [
-                {"choices":[{"delta":{"reasoning_content":"hidden"}}]},
+                {"choices":[{"delta":{"reasoning_content":"返回的思考","signature":"hidden"}}]},
                 {"choices":[{"delta":{"content":"文字","tool_calls":[{"function":{"name":"lookup"}}]}}]},
                 {"choices":[{"delta":{},"finish_reason":"stop"}]}],
             "anthropic": [
-                {"type":"content_block_start","content_block":{"type":"thinking"}},
+                {"type":"content_block_start","content_block":{"type":"thinking","thinking":"返回的思考","signature":"hidden"}},
                 {"type":"content_block_delta","delta":{"type":"text_delta","text":"文字"}},
                 {"type":"message_stop"}],
             "gemini": [
                 {"candidates":[{"content":{"parts":[{"thought":True,"text":"摘要"}]}}]},
                 {"candidates":[{"content":{"parts":[{"text":"文字"}]}}]},
                 {"candidates":[{"finishReason":"STOP"}]}],
-            "ollama": [{"message":{"content":"文字","thinking":"hidden"}},{"done":True}]
+            "ollama": [{"message":{"content":"文字","thinking":"返回的思考"}},{"done":True}]
         }
         for fmt, events in samples.items():
             seen=[]
@@ -281,10 +312,168 @@ class APIFormats(unittest.TestCase):
                 self.assertIn(("output","文字"),seen)
                 self.assertNotIn("hidden",str(seen))
                 if fmt in ("responses","gemini"):self.assertIn(("summary","摘要"),seen)
+                else:self.assertIn(("reasoning","返回的思考"),seen)
                 if fmt=="chat":self.assertIn(("tool","lookup"),seen)
                 transport.return_value=reply(events[:-1])
                 with self.assertRaisesRegex(ValueError,"完整"):
                     ai_api.generate(profile,"整理")
+
+    def review_events(self, fmt, samples, seen):
+        wire = "".join(("" if fmt == "ollama" else "data: ") + json.dumps(e) + "\n\n" for e in samples)
+        return ai_api.ai_stream.read_reply(io.BytesIO(wire.encode()), fmt,
+            lambda k, v: seen.append((k, v)), 100000, secret="synthetic-secret")
+
+    @staticmethod
+    def tool_details(seen):
+        calls = {}
+        for kind, data in seen:
+            if kind == "tool_detail":
+                calls.setdefault(data["key"], {}).update(data)
+        return list(calls.values())
+
+    def test_review_deepseek_chat_parallel_tools_usage_and_progress(self):
+        def chunk(delta, **fields):
+            return {"model":"deepseek-v4-pro", "choices":[dict(delta=delta, **fields)]}
+        search = dict(index=0, id="server1", type="deepseek_web_search",
+                      action=dict(type="search", queries=["角色名称"]))
+        end = dict(search, status="completed", sources=[dict(title="作品表", url="https://example.test/")])
+        events = [
+            chunk(dict(reasoning_content="检查标签")),
+            chunk({}, server_tool_event=dict(type="step_reasoning_done", step=0)),
+            chunk({}, server_tool_event=dict(type="call_started", step=0, call=search)),
+            chunk({}, server_tool_event=dict(type="call_completed", step=0, call=end)),
+            chunk(dict(reasoning_content="归类", tool_calls=[
+                dict(index=0,id="callA",function=dict(name="compare",arguments='{"a":')),
+                dict(index=1,id="callB",function=dict(name="find",arguments='{"api_key":"pri'))])),
+            chunk(dict(tool_calls=[
+                dict(index=1,function=dict(arguments='vate","q":"风景"}')),
+                dict(index=0,function=dict(arguments='2}'))])),
+            chunk(dict(content='{"suggestions":[]}')),
+            chunk(dict(server_tool_calls=[dict(index=0,reasoning_content="检查标签",calls=[
+                dict(end,signature="never-echo")])]),finish_reason="stop"),
+            {"choices":[], "usage":dict(prompt_cache_hit_tokens=120,prompt_cache_miss_tokens=40,
+                completion_tokens=48,completion_tokens_details={"reasoning_tokens":32},
+                server_tool_use={"tool_search":1})}]
+        seen = []
+        self.assertEqual(self.review_events("chat", events, seen), '{"suggestions":[]}')
+        self.assertEqual("".join(v for k,v in seen if k=="reasoning"), "检查标签归类")
+        self.assertEqual([v for k,v in seen if k=="model"], ["deepseek-v4-pro"])
+        self.assertNotIn("private", str(seen))
+        self.assertNotIn("never-echo", str(seen))
+        server, first, second = self.tool_details(seen)
+        self.assertEqual((server["step"],server["status"]), ("1","completed"))
+        self.assertIn("作品表", server["result"])
+        self.assertEqual((first["id"],json.loads(first["arguments"])), ("callA",{"a":2}))
+        self.assertEqual(json.loads(second["arguments"]), {"q":"风景"})
+        self.assertEqual(dict(seen)["usage"],dict(input=160,cached=120,uncached=40,output=48,reasoning=32,tool_search=1))
+
+    def test_review_responses_deduplicates_final_thought_and_arguments(self):
+        thought = {"type":"reasoning","content":[dict(type="reasoning_text",text="检查名称")],
+                   "summary":[dict(type="summary_text",text="核对")],"encrypted_content":"hidden"}
+        call = dict(type="function_call", name="lookup", call_id="call-1", arguments='{"name":"雪"}')
+        events = [
+            dict(type="response.reasoning_text.delta",output_index=0,delta="检查"),
+            dict(type="response.reasoning_text.done",output_index=0,text="检查名称"),
+            dict(type="response.reasoning_summary_text.delta",output_index=0,delta="核"),
+            dict(type="response.output_item.done",output_index=0,item=thought),
+            dict(type="response.output_item.added",output_index=1,item=dict(call,arguments="")),
+            dict(type="response.function_call_arguments.delta",output_index=1,delta='{"name":'),
+            dict(type="response.function_call_arguments.done",output_index=1,arguments=call["arguments"]),
+            dict(type="response.output_item.done",output_index=1,item=call),
+            dict(type="response.completed",response=dict(model="deepseek-flash",output=[
+                thought, call, dict(type="message",content=[dict(type="output_text",text="正文")])]))]
+        seen = []
+        self.assertEqual(self.review_events("responses",events,seen), "正文")
+        for kind, expected in (("summary","核对"),("reasoning","检查名称"),("tool","lookup")):
+            self.assertEqual("".join(v for k,v in seen if k==kind),expected)
+        self.assertNotIn("hidden",str(seen))
+        self.assertEqual(json.loads(self.tool_details(seen)[0]["arguments"]), {"name":"雪"})
+
+    def test_review_complete_json_activity_for_five_formats(self):
+        samples = {
+            "chat":dict(choices=[dict(message=dict(reasoning_content="思考",content="正文",
+                server_tool_calls=[dict(index=0,reasoning_content="核对",calls=[
+                    dict(type="read",action={"url":"https://example.test"},signature="hidden")])]))]),
+            "responses":dict(output=[dict(type="reasoning",encrypted_content="hidden",
+                content=[dict(type="reasoning_text",text="思考")]),dict(type="web_search_call",
+                action={"query":"雪"}),dict(type="message",content=[dict(type="output_text",text="正文")])]),
+            "anthropic":dict(content=[dict(type="redacted_thinking",data="hidden"),
+                dict(type="thinking",thinking="思考",signature="hidden"),
+                dict(type="tool_use",name="look",input={"value":12}),dict(type="text",text="正文")]),
+            "gemini":dict(candidates=[dict(content=dict(parts=[dict(thought=True,text="思考",thoughtSignature="hidden"),
+                dict(functionCall=dict(name="lookup",args={"text":"雪"})),dict(text="正文")]))]),
+            "ollama":dict(message=dict(thinking="思考",content="正文",
+                tool_calls=[dict(function=dict(name="look",arguments={"key1":"synthetic-secret"}))]))}
+        for fmt,data in samples.items():
+            with self.subTest(fmt=fmt), patch.object(ai_api,"request",return_value=data):
+                seen=[]
+                profile=dict(format=fmt,model="m",key="synthetic-secret",tag_organization=True,
+                             activity=lambda k,v:seen.append((k,v)))
+                self.assertEqual(ai_api.generate(profile,"输入"),"正文")
+                self.assertNotIn("hidden",str(seen))
+                self.assertNotIn("synthetic-secret",str(seen))
+                self.assertIn(("summary" if fmt=="gemini" else "reasoning","思考"),seen)
+                self.assertTrue(self.tool_details(seen)[0]["arguments"])
+                self.assertEqual([v for k,v in seen if k=="output"],["正文"])
+
+    def test_review_tool_only_keeps_activity_without_applying_or_executing(self):
+        message = dict(content=None,tool_calls=[dict(id="id",function=dict(name="write",arguments='{"n":1}'))])
+        for stream in (True, False):
+            seen=[]
+            with self.subTest(stream=stream), self.assertRaisesRegex(ValueError,"只返回了工具调用"):
+                if stream:
+                    self.review_events("chat",[dict(choices=[dict(delta=message,finish_reason="tool_calls")])],seen)
+                else:
+                    with patch.object(ai_api,"request",return_value=dict(choices=[dict(message=message)])) as send:
+                        try:
+                            ai_api.generate(dict(format="chat",model="m",activity=lambda k,v:seen.append((k,v))),"输入")
+                        finally:
+                            send.assert_called_once()
+            self.assertEqual(self.tool_details(seen)[0]["name"],"write")
+            self.assertFalse(any(k=="output" for k,v in seen))
+
+    def test_review_split_think_tags_and_anthropic_input(self):
+        seen=[]
+        events=[dict(choices=[dict(delta=dict(content=v))]) for v in
+                ("  <th","ink>思考</th","ink>",'{"text":"<think>"}')]
+        events.append(dict(choices=[dict(finish_reason="stop")]))
+        self.assertEqual(self.review_events("chat",events,seen),'{"text":"<think>"}')
+        self.assertEqual([v for k,v in seen if k=="reasoning"],["思考"])
+        seen=[]
+        events=[
+            dict(type="content_block_start",index=1,content_block=dict(type="server_tool_use",name="search",id="a")),
+            dict(type="content_block_delta",index=1,delta=dict(type="input_json_delta",partial_json='{"q":')),
+            dict(type="content_block_delta",index=1,delta=dict(type="input_json_delta",partial_json='"雪"}')),
+            dict(type="content_block_stop",index=1),
+            dict(type="content_block_start",index=2,content_block=dict(type="web_search_tool_result",
+                 tool_use_id="a",content=[dict(title="雪景",encrypted_content="hidden")])),
+            dict(type="content_block_delta",index=3,delta=dict(type="text_delta",text="正文")),
+            dict(type="message_stop")]
+        self.assertEqual(self.review_events("anthropic",events,seen),"正文")
+        call,=self.tool_details(seen)
+        self.assertEqual(json.loads(call["arguments"]),{"q":"雪"})
+        self.assertIn("雪景",call["result"])
+        self.assertNotIn("hidden",str(seen))
+
+    def test_review_mixed_content_limits_and_interrupted_generation(self):
+        message = dict(content=[dict(type="thinking",thinking="检查分类"),dict(type="text",text='{"suggestions":[]}')],
+                       tool_calls=[dict(function=dict(name="lookup",arguments={"name":i})) for i in range(52)])
+        seen=[]
+        self.assertEqual(self.review_events("chat",[dict(choices=[dict(delta=message,finish_reason="stop")])],seen),
+                         '{"suggestions":[]}')
+        self.assertEqual([v for k,v in seen if k=="reasoning"],["检查分类"])
+        self.assertEqual(len(self.tool_details(seen)),48)
+        self.assertEqual(sum("仅展示前" in v for k,v in seen if k=="status"),1)
+        for reason in ("aborted","insufficient_system_resource","content_filter"):
+            with self.subTest(reason=reason):
+                seen=[]
+                text=dict(content='{"suggestions":[]}')
+                with self.assertRaises(ValueError):
+                    self.review_events("chat",[dict(choices=[dict(delta=text,finish_reason=reason)])],seen)
+                self.assertIn(("finish",reason),seen)
+                with patch.object(ai_api,"request",return_value=dict(choices=[dict(message=text,finish_reason=reason)])):
+                    with self.assertRaises(ValueError):
+                        ai_api.generate(dict(format="chat",model="demo"),"输入")
 
     def test_review_responses_final_text_completes_partial_deltas_once(self):
         answer='{"suggestions":[["merge",2,1,"同义"]]}'

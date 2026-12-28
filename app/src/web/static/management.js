@@ -3,6 +3,9 @@ import {autoEfforts, effortLabel} from '/ai-rules.js';
 import {askConfirmation} from '/dialog.js';
 import {categoryMark, tagMark, findTagForCategory, tagAliasPlan, tagMergeDialog, helpTip} from "/media-meta.js";
 import {categoryInput, enhanceControls, pagination} from "/controls.js";
+import {foldTagQuery, searchTags, tagMatch, tagNameRank} from '/tag-search.js';
+
+import {learnMerges,rules} from '/habits.js';
 
 export function createTagManager({
   host, api, meta, modal, closeModal, refreshed, dirty, esc, authorEditor,
@@ -68,16 +71,18 @@ export function createTagManager({
       renderAuthors();
       return;
     }
-    const filtered = data.tags.filter(tag => {
-      const inCategory = category === "all" ||
-        (category === "none" ? tag.category_id == null : String(tag.category_id) === category);
-      if (!inCategory) return false;
-      const searchable = `${tag.name} ${(tag.aliases || []).join(" ")} ${tag.category_name || ""}`;
-      return searchable.toLocaleLowerCase().includes(keyword.toLocaleLowerCase());
+    const query = foldTagQuery(keyword);
+    const candidates = category === "all" ? data.tags : data.tags.filter(tag =>
+      category === "none" ? tag.category_id == null : String(tag.category_id) === category);
+    const filtered = searchTags(candidates, query, tag => {
+      if (tagNameRank(tag.category_name || "", query)) return true;
+      // Keep literal searches spanning the name, aliases and category.
+      return query.includes(" ") && foldTagQuery(`${tag.name} ${(tag.aliases || []).join(" ")} ${tag.category_name || ""}`).includes(query);
     });
     page = Math.min(page, Math.max(0, Math.ceil(filtered.length / 60) - 1));
     const rows = filtered.slice(page * 60, (page + 1) * 60);
     visibleTagIds = rows.map(t => t.id);
+    const directions=rules(data.library_id,'merge').filter(r=>tagNameRank(r.when,query)||tagNameRank(r.value,query)).slice(0,3);
     const entry = (id, label, count) => `<button type="button" class="category-entry ${category === id ? "active" : ""}" data-category="${id}"><span>${["all", "authors"].includes(id) ? "" : categoryMark(id === "none" ? "" : label, data.categories.find(c => String(c.id) === id)?.color, esc)}${esc(label)}</span><span>${count}</span></button>`;
     const markup = `<div class="taxonomy-layout">
       <aside class="taxonomy-categories" aria-label="标签分类">
@@ -87,7 +92,10 @@ export function createTagManager({
       </aside>
       <section class="taxonomy-table" aria-label="标签管理">
         <div class="compact-toolbar"><strong>${esc(category === "all" ? "全部标签" : category === "none" ? "未分类" : categoryName())}</strong><span class="muted">${filtered.length} 个标签</span><span class="toolbar-spacer"></span>${category !== "all" && category !== "none" ? b("编辑分类", "rename-category") + b("删除分类", "delete-category") : ""}${b("为作品打标", "ai-media")}${b("AI 整理标签", "ai-organize", data.tags.length ? "" : "disabled")}${b("新建标签", "new-tag")}</div>
-        <div class="compact-toolbar"><input id="tag-search" type="search" value="${esc(keyword)}" placeholder="搜索标签、同类名称或分类" aria-label="搜索标签、同类名称或分类"><span id="tag-selection-count">已选 ${selected.size}</span>${b("合并标签", "merge", selected.size ? '' : 'disabled')}${b("同类名称", "aliases", `${selected.size === 1 ? '' : 'disabled'}`)}${b("移动到分类", "move", selected.size ? "" : "disabled")}${b("清除选择", "clear", selected.size ? "" : "disabled")}</div>
+        <div class="compact-toolbar"><span class="feature-help"><input id="tag-search" type="search" value="${esc(keyword)}" placeholder="名称、分类、拼音或首字母" aria-label="搜索标签、同类名称或分类">${hint('搜索标签','tagSearch')}</span><span id="tag-selection-count">已选 ${selected.size}</span>${b("合并标签", "merge", selected.size ? '' : 'disabled')}${b("同类名称", "aliases", `${selected.size === 1 ? '' : 'disabled'}`)}${b("移动到分类", "move", selected.size ? "" : "disabled")}${b("清除选择", "clear", selected.size ? "" : "disabled")}</div>
+        <div class="compact-toolbar" data-merge-hints ${directions.length?'':'hidden'}>
+          ${directions.length?'<span>常用合并方向 · '+directions.map(r=>esc(r.when)+' → '+esc(r.value)).join('，')+'</span><button type="button" class="button" data-route="organize">管理本机建议</button>':''}
+        </div>
         <div class="compact-toolbar"><label class="check-label"><input id="tags-select-page" type="checkbox" aria-label="选择当前页标签" ${rows.length && rows.every(r => selected.has(r.id)) ? 'checked' : ''}>选择当前页</label></div>
         <div class="table-scroll"><div class="taxonomy-columns ${category === 'all' ? 'all-tags' : 'single-category'}">${Array.from({length: category === 'all' ? 2 : 3}, (_, i) => {
       const columns = category === 'all' ? 2 : 3, count = Math.ceil(rows.length / columns), part = rows.slice(i * count, (i + 1) * count);
@@ -101,8 +109,9 @@ export function createTagManager({
       host.querySelector(`[data-edit-tag="${tag.id}"]`).title = tag.name + '（' + (tag.category_name || '未分类') + '）' + (tag.aliases?.length ? '\n同类名称：' + tag.aliases.join('、') : '');
     if (!keepSearch) search(host.querySelector('#tag-search'), render);
     host.querySelector("#category-search").oninput = event => {
+      const query = foldTagQuery(event.target.value);
       for (const item of host.querySelectorAll("[data-category]"))
-        item.hidden = !item.textContent.toLocaleLowerCase().includes(event.target.value.toLocaleLowerCase());
+        item.hidden = !tagNameRank(item.firstElementChild.textContent, query);
     };
     host.querySelector("#tags-select-page").onchange = async event => {
       if (editing && !await cancelInline()) return;
@@ -171,6 +180,7 @@ export function createTagManager({
   }
 
   function remapSelection(result) {
+    learnMerges(meta(),result.tag_map);
     const values = [...selected].map(id => Object.hasOwn(result.tag_map || {}, id) ? result.tag_map[id] : id);
     selected.clear();
     for (const id of values) if (id != null) selected.add(id);
@@ -538,7 +548,7 @@ export function createTagManager({
         case "ai-media": {
           modal(
             '选择要打标的作品',
-            '<label class="field">搜索作品<input id="ai-find" type="search"></label><div id="ai-matches" class="ai-picker-list"></div>',
+            '<p class="hint">选好作品后，在编辑页按 F2 或点「快速打标」即可手动增减标签，也可展开 AI 打标。</p><label class="field">搜索作品<input id="ai-find" type="search"></label><div id="ai-matches" class="ai-picker-list"></div>',
             null
           );
           const input = document.querySelector('#ai-find'), list = document.querySelector('#ai-matches');
@@ -650,7 +660,9 @@ export function annotationPicker(host, {rows, categories = [], counts, total, la
   host.innerHTML = `<div class="annotation-filters" data-ui-filter><input type="search" aria-label="搜索${label}" placeholder="搜索${label}">${categories.length ? `<select aria-label="按分类筛选${label}"><option value="all">全部分类</option><option value="none">未分类</option>${categories.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select>` : ""}</div><div class="annotation-options"></div><div class="annotation-pages"></div>`;
 
   function draw() {
-    const filtered = rows.filter(r => r.name.toLocaleLowerCase().includes(keyword.toLocaleLowerCase()) && (category === "all" || (category === "none" ? r.category_id == null : String(r.category_id) === category)));
+    const query = foldTagQuery(keyword);
+    const filtered = rows.filter(r => (categories.length || label === '标签' ? tagMatch(r, query).rank : r.name.toLowerCase().includes(query)) &&
+      (category === "all" || (category === "none" ? r.category_id == null : String(r.category_id) === category)));
     page = Math.min(page, Math.max(0, Math.ceil(filtered.length / 60) - 1));
     const shown = filtered.slice(page * 60, (page + 1) * 60);
     const list = host.querySelector(".annotation-options");

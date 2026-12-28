@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -18,8 +19,82 @@ from urllib.parse import urlsplit
 
 from . import group_files, paths
 from .media_time import normalize_published_at
+from .tag_search import matches_spelling, spelling_query
 
 _STANDALONE_TYPE_PARAMS = ','.join('?' for _ in group_files.STANDALONE_TYPES)
+
+
+class ThumbnailCache:
+    """Disposable, versioned sidecar. Each scan owns one connection, never the library lock."""
+    limit = 50000
+
+    def __init__(self, library_path):
+        library = Path(library_path)
+        self.path = library.with_name(library.name + ".thumb-index.sqlite3")
+        self.conn = None
+        self._room = 0
+
+    def __enter__(self):
+        try:
+            if self.path.is_symlink() or self.path.resolve().parent != self.path.parent.resolve():
+                return self
+            self.conn = sqlite3.connect(self.path, timeout=.25)
+            with self.conn:
+                self.conn.execute("PRAGMA trusted_schema=OFF")
+                self.conn.execute("PRAGMA page_size=8192")
+                self.conn.execute("""CREATE TABLE IF NOT EXISTS sample (
+                    id INTEGER PRIMARY KEY, stamp INTEGER, size INTEGER, created INTEGER,
+                    version INTEGER, vector BLOB, pixels BLOB)""")
+        except (OSError, sqlite3.Error, RuntimeError):
+            self.close()
+        return self
+
+    def close(self):
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def fetch(self, ids, column):
+        if not self.conn or not ids:
+            return {}
+        field = {"vector": "vector", "pixels": "pixels", "present": "1"}[column]
+        try:
+            rows = self.conn.execute(
+                f"SELECT id,stamp,size,created,{field} FROM sample WHERE version=1 "
+                f"AND length(vector)=400 AND length(pixels)=1728 AND id IN ({','.join('?'*len(ids))})", ids)
+            return {r[0]: (r[1:4], r[4]) for r in rows}
+        except sqlite3.Error:
+            self.close()
+            return {}
+
+    def save(self, batch):
+        if not self.conn or not batch:
+            return
+        try:
+            with self.conn:
+                self.conn.executemany("INSERT OR REPLACE INTO sample VALUES(?,?,?,?,1,?,?)", batch)
+                self._room -= len(batch)
+                if self._room >= 0:
+                    return
+                excess = self.conn.execute("SELECT count(*) FROM sample").fetchone()[0] - self.limit
+                self._room = max(0, -excess)
+                if excess > 0:
+                    self.conn.execute("DELETE FROM sample WHERE id IN (SELECT id FROM sample ORDER BY id LIMIT ?)", (excess,))
+        except (sqlite3.Error, OverflowError):
+            self.close()  # Read-only, busy, damaged or full disk. Results still come from thumbnails.
+
+    def discard_removed(self, active):
+        if self.conn:
+            try:
+                with self.conn:
+                    obsolete = [r for r in self.conn.execute("SELECT id FROM sample LIMIT ?", (self.limit,))
+                                if r[0] not in active]
+                    self.conn.executemany("DELETE FROM sample WHERE id=?", obsolete)
+            except sqlite3.Error:
+                self.close()
 
 
 class AITagCache:
@@ -109,6 +184,49 @@ CREATE TABLE IF NOT EXISTS media (
     cover_hidden   INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS inspiration_board (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL DEFAULT 1,
+    cards TEXT NOT NULL, updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reading_position (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    member INTEGER REFERENCES media(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL, seconds REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_mark (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    seconds REAL NOT NULL, label TEXT NOT NULL, notes TEXT NOT NULL, favorite INTEGER NOT NULL,
+    UNIQUE(media_id,seconds)
+);
+CREATE TABLE IF NOT EXISTS organize_later (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    added TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tool_history (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    steps TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tool_origin (
+    result_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    source_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    PRIMARY KEY(result_id,source_id), CHECK(result_id<>source_id)
+);
+CREATE INDEX IF NOT EXISTS origin_reverse ON tool_origin(source_id);
+CREATE TABLE IF NOT EXISTS image_version (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    family TEXT NOT NULL, preferred INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS version_family ON image_version(family, preferred DESC, media_id);
+CREATE UNIQUE INDEX IF NOT EXISTS version_primary ON image_version(family) WHERE preferred=1;
+CREATE TABLE IF NOT EXISTS different_image (
+    first_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    second_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    PRIMARY KEY(first_id,second_id), CHECK(first_id < second_id)
+);
+CREATE INDEX IF NOT EXISTS different_reverse ON different_image(second_id);
 CREATE TABLE IF NOT EXISTS storage_check (
     media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
     rel_path TEXT NOT NULL,
@@ -273,6 +391,7 @@ CREATE INDEX IF NOT EXISTS idx_author_directory ON author(name COLLATE NOCASE);
 # Track visible changes in the same transaction, including edits from a peer
 # between two storage batches. Rollbacks also roll back this counter.
 _VISIBLE_TABLES = (
+    "inspiration_board", "video_mark", "image_version", "different_image", "organize_later", "tool_history", "tool_origin",
     "media", "media_group", "group_folder", "media_tag", "media_author", "media_link",
     "author", "author_alias", "author_link", "author_avatar", "author_platform", "platform",
     "tag", "category", "tag_alias", "record_archive", "smart_collection", "import_batch",
@@ -300,7 +419,38 @@ def _published_first_order_sql(alias):
 
 
 _MEDIA_NAME_FIELDS = ("alias", "original_name")
-_MEDIA_SEARCH_FIELDS = (*_MEDIA_NAME_FIELDS, "notes", "description")
+_MEDIA_SEARCH_FIELDS = (*_MEDIA_NAME_FIELDS, "file_name", "notes", "description")
+# Only these fixed identifiers are interpolated. All search text is bound.
+_SEARCH_RELATIONS = (
+    ("tag", "tag", "tag", "id"),
+    ("tag_alias", "tag", "tag_alias", "tag_id"),
+    ("author", "author", "author", "id"),
+    ("author_alias", "author", "author_alias", "author_id"),
+)
+
+
+def _search_terms(keyword):
+    """Quoted phrases, required words and -exclusions. Bound SQL for long pasted text."""
+    terms = []
+    for match in re.finditer(r'(-?)"([^"]+)"(?=\s|$)|(-?)(\S+)', keyword.strip()):
+        if len(terms) == 11:
+            terms.append((False, match.string[match.start():]))
+            break
+        negative, phrase, minus, word = match.groups()
+        item = (bool(negative or minus), phrase or word)
+        if item not in terms:
+            terms.append(item)
+    return terms
+
+
+def _first_term(keyword):
+    return next((word for negative, word in _search_terms(keyword) if not negative), "")
+
+
+def _picture_distance(a, b):
+    if all(isinstance(v, str) and re.fullmatch("[0-9a-fA-F]{16}", v) for v in (a, b)):
+        return (int(a, 16) ^ int(b, 16)).bit_count()
+    return 65
 
 
 def _keyword_pattern(keyword):
@@ -312,7 +462,17 @@ def _like_fields(alias, fields):
     return " OR ".join(f"{alias}.{field} LIKE ? ESCAPE '\\'" for field in fields)
 
 
-def _media_keyword(alias, pattern, search_metadata):
+def _label_match(kind, pattern, spelling, column="name"):
+    clause = f"{column} LIKE ? ESCAPE '\\'"
+    if kind == "tag" and spelling:
+        return f"({clause} OR tag_spelling({column}, ?))", (pattern, spelling)
+    return clause, (pattern,)
+
+
+def _media_keyword(alias, term, search_metadata, *, exact=False):
+    pattern = _keyword_pattern(term)
+    if exact:
+        pattern = pattern[1:-1]
     fields = _MEDIA_SEARCH_FIELDS if search_metadata else _MEDIA_NAME_FIELDS
     clause = _like_fields(alias, fields)
     params = (pattern,) * len(fields)
@@ -320,7 +480,26 @@ def _media_keyword(alias, pattern, search_metadata):
         clause += (f" OR EXISTS (SELECT 1 FROM media_link link WHERE link.media_id={alias}.id "
                    f"AND ({_like_fields('link', ('url', 'alias'))}))")
         params += (pattern, pattern)
+        # Only literal whole fields get the existing exact-match sort boost.
+        spelling = "" if exact else spelling_query(term)
+        for _, kind, table, ref in _SEARCH_RELATIONS:
+            match, values = _label_match(kind, pattern, spelling)
+            clause += (f" OR {alias}.id IN (SELECT media_id FROM media_{kind} WHERE {kind}_id IN "
+                       f"(SELECT {ref} FROM {table} WHERE {match}))")
+            params += values
     return f"({clause})", params
+
+
+def _relevant_first(keyword, order, params):
+    """Promote whole-field matches before paginating the default search order."""
+    term = _first_term(keyword)
+    if not term:
+        return order, params
+    exact, values = _media_keyword("m", term, True, exact=True)
+    member = exact.replace("m.", "detail.")
+    return (f"CASE WHEN {exact} OR (m.media_type='group' AND EXISTS (SELECT 1 FROM media detail "
+            f"WHERE detail.group_id=m.id AND {member})) THEN 0 ELSE 1 END, {order}",
+            [*params, *values, *values])
 
 
 def _search_excerpt(value, needle):
@@ -531,6 +710,8 @@ class Database:
     def _connect(self):
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.create_function("link_host", 1, _link_host)
+        self.conn.create_function("picture_distance", 2, _picture_distance, deterministic=True)
+        self.conn.create_function("tag_spelling", 2, matches_spelling, deterministic=True)
         self.conn.create_function("fs_path_key", 1, os.path.normcase, deterministic=True)
         self.conn.row_factory = sqlite3.Row
         try:
@@ -1348,7 +1529,7 @@ class Database:
                collapse=True, exclude_tag_ids=None, author_id=None, platform_id=None,
                collection="", tag_mode="all", orientation="", min_size=0, max_size=0,
                min_width=0, min_height=0, min_duration=0, max_duration=0,
-               search_metadata=False, search_tags=False):
+               search_metadata=False):
         """构造查询条件。
 
         collapse=True 时用于媒体库展示：已被归入“组”的单个媒体不再单独显示，
@@ -1367,18 +1548,21 @@ class Database:
                 "WHERE cover_hidden = 1 AND cover_media_id IS NOT NULL)"
             )
 
-        def match_self_or_member(expression, parameters=()):
+        def match_self_or_member(expression, parameters=(), negative=False):
+            if negative:
+                expression = f"COALESCE({expression}, 0)"
+            prefix = "NOT " if negative else ""
             if collapse:
                 member = expression.replace("m.", "detail.")
                 # Only groups can have children. Skip a correlated lookup for
                 # every ordinary file that does not match the filter.
                 clauses.append(
-                    f"({expression} OR (m.media_type = 'group' AND EXISTS ("
+                    f"{prefix}({expression} OR (m.media_type = 'group' AND EXISTS ("
                     f"SELECT 1 FROM media detail WHERE detail.group_id = m.id AND {member})))"
                 )
                 where_params.extend((*parameters, *parameters))
             else:
-                clauses.append(expression)
+                clauses.append(prefix + expression)
                 where_params.extend(parameters)
 
         if media_type:
@@ -1387,14 +1571,10 @@ class Database:
             clauses.append("m.id IN (SELECT media_id FROM media_author WHERE author_id = ?)")
             where_params.append(author_id)
         if keyword:
-            pattern = _keyword_pattern(keyword)
-            clause, values = _media_keyword("m", pattern, search_metadata)
-            if search_tags:
-                clause = (f"({clause} OR m.file_name LIKE ? ESCAPE '\\' OR EXISTS "
-                          "(SELECT 1 FROM media_tag mt JOIN tag ON tag.id=mt.tag_id "
-                          "WHERE mt.media_id=m.id AND tag.name LIKE ? ESCAPE '\\'))")
-                values = (*values, pattern, pattern)
-            match_self_or_member(clause, values)
+            terms = _search_terms(keyword) if search_metadata else [(False, keyword)]
+            for negative, term in terms:
+                clause, values = _media_keyword("m", term, search_metadata)
+                match_self_or_member(clause, values, negative)
 
         # All selected attributes must match the same member of a group.
         shapes = {
@@ -1594,11 +1774,14 @@ class Database:
         joins, where, params = self._where(spec.media_type, spec.keyword or None,
                                          spec.tag_ids or None, search_metadata=search_metadata,
                                          **spec.extra_filters())
+        order = orders.get(sort, orders["newest"])
+        if search_metadata and spec.keyword and sort in ("", "newest", None):
+            order, params = _relevant_first(spec.keyword, order, params)
         if available_only:
             where += " AND " + self._ROAM_AVAILABLE
         with self._lock:
             return self.conn.execute(
-                f"SELECT m.* FROM media m{joins} WHERE {where} ORDER BY {orders.get(sort, orders['newest'])} LIMIT ? OFFSET ?",
+                f"SELECT m.* FROM media m{joins} WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*params, limit, offset)).fetchall()
 
     def roam_group_covers(self, group_ids):
@@ -1619,19 +1802,120 @@ class Database:
                 WHERE g.id IN ({marks}) AND g.media_type='group'""", group_ids).fetchall()
         return {r["group_id"]: dict(r) for r in rows}
 
-    def roam_page(self, scope, filters, offset, sort, month, timeline, seed, leading_ids=()):
-        """Apply search within the saved scope; month counts cover the full filtered result."""
+    def _roam_source(self, scope, filters, available):
         joins, where, params = self._where(filters.media_type, filters.keyword.strip(),
-                                           filters.tag_ids, search_metadata=True, search_tags=True,
+                                           filters.tag_ids, search_metadata=True,
                                            **filters.extra_filters())
         if not scope.is_empty():
             sj, sw, sp = self._where(scope.media_type, scope.keyword, scope.tag_ids,
                                      search_metadata=True, **scope.extra_filters())
             where += f" AND m.id IN (SELECT m.id FROM media m{sj} WHERE {sw})"
             params = [*params, *sp]
-        if seed is not None:
+        if available:
             where += f" AND {self._ROAM_AVAILABLE}"
-        source = f"FROM media m{joins} WHERE {where}"
+        return f"FROM media m{joins} WHERE {where}", params
+
+    def roam_discovery(self, mode, seed, previous, history, anchor, explore, scope, filters, limit=12, omit=()):
+        """Rank IDs within the filtered library. Only fetch full records for the short list."""
+        source, args = self._roam_source(scope, filters, True)
+        today = self.now_iso()[:10]
+        if mode == "older":
+            source += " AND m.imported_at < ?"
+            args.append(today)
+        if mode == "anniversary":
+            source += " AND substr(m.imported_at,1,4) < ? AND substr(m.imported_at,6,2)=?"
+            args.extend((today[:4], today[5:7]))
+        if omit:
+            source += " AND m.id NOT IN (" + ",".join("?" * len(omit)) + ")"
+            args.extend(omit)
+        if mode == "similar":
+            source += " AND m.id != ? AND m.id != COALESCE((SELECT group_id FROM media WHERE id=?),-1)"
+            args.extend((anchor, anchor))
+
+        def positions(items):
+            first = {}
+            for pos, mid in enumerate(items, 1):
+                first.setdefault(mid, pos)
+            return first
+
+        def values(items):
+            # Give SQLite integer affinity so it can index the lookups by id.
+            return ("VALUES " + ",".join(f"(CAST(? AS INTEGER),{pos})" for pos in items.values())
+                    if items else "SELECT NULL,0 WHERE 0")
+
+        history, previous = positions(history), positions(previous)
+
+        # The seed produces the same order for a page refresh. Shuffle inside each month
+        # as well as across months, without materializing the library on the client.
+        rng = random.Random(seed)
+        multiplier = rng.randrange(1, 2147483647)
+        shuffle = "(((m.id % 2147483647) * ? + ?) % 2147483647)" if mode != "random" else "random()"
+        fields = "0 AS affinity, 65 AS distance"
+        candidates = "SELECT * FROM sample"
+        prefix = []
+        if mode in ("similar", "mix", "surprise"):
+            if mode == "similar":
+                anchors = "SELECT ?"
+                prefix.append(anchor)
+            else:
+                anchors = ("SELECT id FROM seen WHERE pos<=32 UNION SELECT id FROM "
+                           "(SELECT id FROM media WHERE favorite=1 AND missing=0 ORDER BY imported_at DESC,id DESC LIMIT 32)")
+            # Probe the few relations on this work, not every tag or author of
+            # the anchors. Unary + keeps the IN test out of the composite index.
+            fields = """(SELECT count(*) FROM media_tag rel WHERE rel.media_id=m.id AND +rel.tag_id IN
+                             (SELECT tag_id FROM media_tag WHERE media_id IN (SELECT id FROM anchors)))
+                       + 2*(SELECT count(*) FROM media_author rel WHERE rel.media_id=m.id AND +rel.author_id IN
+                             (SELECT author_id FROM media_author WHERE media_id IN (SELECT id FROM anchors))) AS affinity"""
+            if mode == "similar":
+                fields += ", picture_distance(m.phash,(SELECT phash FROM media WHERE id=(SELECT id FROM anchors))) AS distance"
+                candidates += " WHERE affinity>0 OR distance<=12"
+            else:
+                fields += ", 65 AS distance"
+        else:
+            anchors = "SELECT NULL WHERE 0"
+        rank = {
+            "older": "month_row, draw", "time": "month_row, draw",
+            "forgotten": "last_seen DESC, draw",
+            "anniversary": "same_day DESC, draw",
+            "similar": "((distance<=12)*4 + affinity) DESC, distance, draw",
+            "surprise": "affinity, last_seen DESC, draw",
+            "random": "draw",
+            "mix": "draw / 2147483647.0 + min(affinity,4) * (? - 50) / 100.0",
+        }[mode]
+        monthly = ("row_number() OVER (PARTITION BY period ORDER BY repeated, draw)"
+                   if mode in ("older", "time") else "1")
+        sql = f"""
+            WITH seen(id,pos) AS MATERIALIZED ({values(history)}),
+            prior(id,pos) AS MATERIALIZED ({values(previous)}),
+            anchors(id) AS MATERIALIZED ({anchors}), sample AS (
+                SELECT m.id, substr(m.imported_at,1,7) AS period, substr(m.imported_at,6,5)=? AS same_day,
+                       COALESCE((SELECT 61-pos FROM prior WHERE prior.id=m.id),0) AS repeated,
+                       COALESCE((SELECT pos FROM seen WHERE seen.id=m.id),999) AS last_seen,
+                       {shuffle} AS draw, {fields}
+                {source}
+            ), ranked AS (SELECT *, {monthly} AS month_row FROM ({candidates}))
+            SELECT id, affinity, distance FROM ranked ORDER BY repeated, {rank}, id LIMIT ?
+        """
+        params = [*history, *previous, *prefix, today[5:]]
+        if mode != "random":
+            params.extend((multiplier, rng.randrange(2147483647)))
+        params.extend(args)
+        if mode == "mix":
+            params.append(explore)
+        with self._lock:
+            # Limit the sorted projection before fetching the full rows. get_media_many
+            # restores the order supplied by the ranked query, including seeded ties.
+            picked = {r["id"]: r for r in self.conn.execute(sql, (*params, limit))}
+            rows = [dict(row, **dict(picked[row["id"]])) for row in self.get_media_many(picked)]
+            covers = self.roam_group_covers([row["id"] for row in rows if row["media_type"] == "group"])
+            for row in rows:
+                if row["id"] in covers:
+                    row["cover"] = covers[row["id"]]
+            return rows
+
+    def roam_page(self, scope, filters, offset, sort, month, timeline, seed, leading_ids=()):
+        """Apply search within the saved scope; month counts cover the full filtered result."""
+        source, params = self._roam_source(scope, filters, seed is not None)
         period = "COALESCE(strftime('%Y-%m',m.imported_at),'unknown')"
         order = {"name": "COALESCE(NULLIF(m.alias,''),m.original_name) COLLATE NOCASE,m.id",
                  "oldest": "m.imported_at,m.id", "size": "m.file_size DESC,m.id DESC"}.get(
@@ -1646,22 +1930,31 @@ class Database:
                     source += f" AND {period}=?"
                     params = [*params, month]
                 order = f"({period}='unknown'), m.imported_at DESC, m.id DESC"
-            total = self.conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
-            if seed is not None:
-                order = "(((m.id % 2147483647) * ?) % 2147483647),m.id"
-                if leading_ids:
-                    cases = " ".join(f"WHEN ? THEN {i}" for i in range(len(leading_ids)))
-                    order = f"CASE m.id {cases} ELSE {len(leading_ids)} END, " + order
-                params = [*params, *leading_ids, 1 + seed % 2147483646]
-            rows = self.conn.execute(
-                f"SELECT m.id,m.alias,m.original_name,m.file_name,m.media_type,m.width,m.height,"
-                f"m.favorite,m.imported_at,m.missing {source} ORDER BY {order} LIMIT 60 OFFSET ?",
-                (*params, offset)).fetchall()
+            columns = ("m.id,m.alias,m.original_name,m.file_name,m.media_type,m.width,m.height,"
+                       "m.favorite,m.imported_at,m.missing")
+            if not timeline and seed is None and self._combined_terms(filters.keyword, sort):
+                rows, total = self._combined_page(source, params, filters.keyword, offset, 60, columns)
+            else:
+                total = self.conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+                if not timeline and seed is None and filters.keyword and sort in ("", "newest", None):
+                    order, params = _relevant_first(filters.keyword, order, params)
+                if seed is not None:
+                    order = "(((m.id % 2147483647) * ?) % 2147483647),m.id"
+                    if leading_ids:
+                        cases = " ".join(f"WHEN ? THEN {i}" for i in range(len(leading_ids)))
+                        order = f"CASE m.id {cases} ELSE {len(leading_ids)} END, " + order
+                    params = [*params, *leading_ids, 1 + seed % 2147483646]
+                rows = self.conn.execute(
+                    f"SELECT {columns} {source} ORDER BY {order} LIMIT 60 OFFSET ?",
+                    (*params, offset)).fetchall()
             items = {r["id"]: {**dict(r), "tags": []} for r in rows}
             covers = self.roam_group_covers([r["id"] for r in rows if r["media_type"] == "group"])
             for gid, cover in covers.items():
                 items[gid]["cover"] = cover
             if items:
+                if filters.keyword:
+                    for mid, hit in self._library_search_matches(list(items), filters.keyword).items():
+                        items[mid]["search_match"] = hit
                 marks = ",".join("?" * len(items))
                 for r in self.conn.execute(
                     f"SELECT mt.media_id,t.id,t.name FROM media_tag mt JOIN tag t ON t.id=mt.tag_id "
@@ -1721,11 +2014,43 @@ class Database:
         names = {row["id"]: row["alias"] or row["original_name"] for row in anchors}
         return [{**dict(row), "anchor_name": names[row["anchor_id"]]} for row in rows]
 
+    @staticmethod
+    def _combined_terms(keyword, sort):
+        # Broad single terms and explicit sorts often benefit from an indexed
+        # LIMIT without materialization. Combine passes only for multi-term rank.
+        if not keyword or sort not in ("", "newest", None):
+            return False
+        terms = _search_terms(keyword)
+        return len(terms) > 1 and any(not negative for negative, _ in terms)
+
+    def _combined_page(self, source, params, keyword, offset, limit, columns):
+        """Count and rank the same filtered IDs. The caller holds the database lock."""
+        order, values = _relevant_first(keyword, "m.imported_at DESC,m.id DESC", params)
+        rows = [dict(row) for row in self.conn.execute(
+            f"WITH hits AS MATERIALIZED (SELECT m.id {source}) "
+            f"SELECT {columns}, (SELECT count(*) FROM hits) AS hit_count "
+            f"FROM hits h JOIN media m ON m.id=h.id ORDER BY {order} LIMIT ? OFFSET ?",
+            (*values, limit, offset))]
+        total = 0
+        if rows:
+            for row in rows:
+                total = row.pop("hit_count")
+        elif offset or not limit:
+            # A stale page still needs the true total so the UI can move back.
+            total = self.conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+        return rows, total
+
     def web_library_page(self, spec, offset, limit, sort):
         with self._lock:
-            rows = self.web_media(spec, offset, limit, sort, search_metadata=True)
-            total = self.count_media(spec.media_type, spec.keyword, spec.tag_ids or None,
-                                     search_metadata=True, **spec.extra_filters())
+            if self._combined_terms(spec.keyword, sort):
+                joins, where, params = self._where(spec.media_type, spec.keyword, spec.tag_ids or None,
+                                                   search_metadata=True, **spec.extra_filters())
+                rows, total = self._combined_page(f"FROM media m{joins} WHERE {where}", params, spec.keyword,
+                                                  offset, limit, "m.*")
+            else:
+                rows = self.web_media(spec, offset, limit, sort, search_metadata=True)
+                total = self.count_media(spec.media_type, spec.keyword, spec.tag_ids or None,
+                                         search_metadata=True, **spec.extra_filters())
             if spec.keyword and rows:
                 matches = self._library_search_matches([row["id"] for row in rows], spec.keyword)
                 rows = [dict(row, search_match=matches.get(row["id"])) for row in rows]
@@ -1733,13 +2058,29 @@ class Database:
 
     def _library_search_matches(self, media_ids, keyword):
         """Build one excerpt per visible result, preferring the work itself over its members."""
+        keyword = _first_term(keyword)
+        if not keyword or not media_ids:
+            return {}
         pattern = _keyword_pattern(keyword)
-        root_match, root_params = _media_keyword("root", pattern, True)
-        member_match, member_params = _media_keyword("member", pattern, True)
+        root_match, root_params = _media_keyword("root", keyword, True)
+        member_match, member_params = _media_keyword("member", keyword, True)
         link_match = _like_fields("candidate", ("url", "alias"))
         marks = ",".join("?" for _ in media_ids)
+        labels, label_params = "", []
+        spelling = spelling_query(keyword)
+        for field, kind, table, ref in _SEARCH_RELATIONS:
+            match, values = _label_match(kind, pattern, spelling, "label.name")
+            label_params.extend(values)
+            priority = ""
+            if kind == "tag" and spelling:
+                priority = "label.name LIKE ? ESCAPE '\\' DESC, "
+                label_params.append(pattern)
+            labels += (f" (SELECT label.name FROM media_{kind} rel JOIN {table} label ON label.{ref}=rel.{kind}_id"
+                       f" WHERE rel.media_id=hit.id AND {match}"
+                       f" ORDER BY {priority}length(label.name), label.name LIMIT 1) AS {field},")
         rows = self.conn.execute(
-            "SELECT root.id, hit.id AS hit_id, hit.alias, hit.original_name, hit.notes, hit.description,"
+            "SELECT root.id, hit.id AS hit_id, hit.alias, hit.original_name, hit.file_name, hit.notes, hit.description,"
+            f"{labels}"
             " link.url, link.alias AS link_alias FROM media root JOIN media hit ON hit.id=COALESCE("
             f" CASE WHEN root.media_type='group' AND NOT COALESCE({root_match}, 0) THEN ("
             " SELECT member.id FROM media member LEFT JOIN media_group position"
@@ -1750,18 +2091,28 @@ class Database:
             " SELECT candidate.rowid FROM media_link candidate"
             f" WHERE candidate.media_id=hit.id AND ({link_match}) ORDER BY candidate.rowid LIMIT 1)"
             f" WHERE root.id IN ({marks})",
-            (*root_params, *member_params, pattern, pattern, *media_ids),
+            (*label_params, *root_params, *member_params, pattern, pattern, *media_ids),
         )
         # SQLite LIKE folds ASCII case only. Use the same rules when locating the highlight.
         needle = re.compile(re.escape(keyword), re.IGNORECASE | re.ASCII)
         matches = {}
         for row in rows:
-            for field in ("notes", "description", "url", "link_alias", *_MEDIA_NAME_FIELDS):
+            member = (row["alias"] or row["original_name"]) if row["hit_id"] != row["id"] else None
+            fields = ("notes", "description", "url", "link_alias", *_MEDIA_NAME_FIELDS, "file_name",
+                      *(rel[0] for rel in _SEARCH_RELATIONS))
+            for field in sorted(fields, key=lambda k: len(row[k] or "") != len(keyword)):
                 excerpt = _search_excerpt(row[field], needle)
                 if excerpt is not None:
-                    member = (row["alias"] or row["original_name"]) if row["hit_id"] != row["id"] else None
                     matches[row["id"]] = dict(excerpt, field=field, member=member)
                     break
+            else:
+                # A spelling match has no literal substring. Show the original label.
+                for field in ("tag", "tag_alias"):
+                    name = row[field]
+                    if name:
+                        matches[row["id"]] = dict(before="", match=name[:80], after="…" if len(name) > 80 else "",
+                                                  field=field, member=member)
+                        break
         return matches
 
     def group_page(self, group_id, offset=0, limit=60):
@@ -1889,9 +2240,35 @@ class Database:
                     JOIN media m ON m.id=l.media_id WHERE media_type!='group' AND host!=''
                     GROUP BY host ORDER BY 2 DESC,host LIMIT 10"""))
 
+    def exhibit_subject(self, kind, seed):
+        table,link,key=("author","media_author","author_id") if kind=="author" else ("tag","media_tag","tag_id")
+        with self._lock:
+            query=f"""SELECT a.id,a.name FROM {table} a WHERE EXISTS(
+                    SELECT 1 FROM {link} l JOIN media m ON m.id=l.media_id
+                    WHERE l.{key}=a.id AND m.media_type='image' AND NOT m.missing)"""
+            count=self.conn.execute("SELECT COUNT(*) FROM ("+query+")").fetchone()[0]
+            if count:
+                return self.conn.execute(query+" ORDER BY a.id LIMIT 1 OFFSET ?",(seed%count,)).fetchone()
+            return None
+
+    def visual_index_page(self, before, limit):
+        with self._lock:
+            return self.conn.execute(
+                "SELECT id FROM media WHERE id < ? AND media_type='image' AND missing=0 ORDER BY id DESC LIMIT ?",
+                (before, limit)).fetchall()
+
     def tool_scan(self, kind):
         # Fetch bounded pages under the lock. Yield only after releasing it for image IO.
         statements = {
+            "visual": """SELECT m.id, m.imported_at,
+                m.original_name || ' ' || COALESCE(m.alias,'') || ' ' || substr(COALESCE(m.description,''),1,500) name,
+                (SELECT json_group_array(tag_id) FROM media_tag WHERE media_id=m.id) tag_ids,
+                (SELECT json_group_array(author_id) FROM media_author WHERE media_id=m.id) author_ids,
+                (SELECT json_group_array(t.name) FROM media_tag mt JOIN tag t ON t.id=mt.tag_id WHERE mt.media_id=m.id) tags,
+                (SELECT json_group_array(ta.name) FROM media_tag mt JOIN tag_alias ta ON ta.tag_id=mt.tag_id WHERE mt.media_id=m.id) aliases,
+                (SELECT group_concat(a.name||' '||COALESCE(aa.name,''),' ') FROM media_author ma
+                 JOIN author a ON a.id=ma.author_id LEFT JOIN author_alias aa ON aa.author_id=a.id WHERE ma.media_id=m.id) authors
+                FROM media m WHERE m.media_type='image' AND NOT m.missing ORDER BY m.id""",
             "lookup": """SELECT id,phash,sha256,lossy_sha256 FROM media
                          WHERE media_type='image' AND missing=0 ORDER BY id""",
             "colors": """SELECT id FROM media WHERE media_type='image' AND missing=0 ORDER BY id""",
@@ -2166,7 +2543,7 @@ class Database:
             self.conn.execute("BEGIN IMMEDIATE")
             marks = ",".join("?" * len(ordered))
             members = self.conn.execute(
-                f"SELECT group_id FROM media WHERE id IN ({marks}) AND media_type <> 'group'", ordered
+                f"SELECT group_id, imported_at FROM media WHERE id IN ({marks}) AND media_type <> 'group'", ordered
             ).fetchall()
             if len(members) != len(ordered):
                 raise ValueError("待分组的媒体已发生变化")
@@ -2180,7 +2557,8 @@ class Database:
                 return {"group_message": "未创建组。部分媒体已有组归属，已保留各项的原有归属。"}
             if not include_existing_ungrouped and not new_ids.issuperset(ordered):
                 return {"group_message": "未创建组。本批含库中已有的独立媒体，已保留为独立媒体。"}
-            gid, _ = self._write_group_members(None, ordered, name)
+            received_at = max(row["imported_at"] for row in members)
+            gid, _ = self._write_group_members(None, ordered, name, received_at=received_at)
             if metadata:
                 self.save_editor([dict(metadata, id=gid)])
         self.retry_group_cover(gid)
@@ -2196,13 +2574,13 @@ class Database:
                 self.retry_group_cover(gid)
         return group_id
 
-    def _write_group_members(self, group_id, ordered, name, positions=None):
+    def _write_group_members(self, group_id, ordered, name, positions=None, *, received_at=None):
         """Update membership and inherited annotations in the caller's write transaction."""
         if group_id is None:
             group_id = self.conn.execute(
                 """INSERT INTO media (file_name, rel_path, original_name, media_type, imported_at)
                    VALUES (?,?,?,'group',?)""",
-                (name or "未命名组", f"__group__/{uuid.uuid4().hex}", name, self.now_iso()),
+                (name or "未命名组", f"__group__/{uuid.uuid4().hex}", name, received_at or self.now_iso()),
             ).lastrowid
         elif name is not None:
             self.conn.execute("UPDATE media SET alias=CASE WHEN alias=original_name THEN ? ELSE alias END, "
@@ -3334,6 +3712,290 @@ class Database:
         for mid in cover_changes:
             self.refresh_media_cover(mid)
 
+    def boards(self, board_id=None):
+        with self._lock:
+            rows=[dict(r) for r in self.conn.execute(
+                "SELECT id,name,revision FROM inspiration_board ORDER BY updated DESC,id DESC LIMIT 40")]
+            if not rows and not board_id:
+                return dict(boards=[],board=None)
+            target=board_id or rows[0]["id"]
+            row=self.conn.execute("SELECT * FROM inspiration_board WHERE id=?",(target,)).fetchone()
+            if not row:
+                raise ValueError("画板已被移除，请重新选择。")
+            board=dict(row)
+            board["cards"]=self._board_cards(json.loads(row["cards"]))
+            return dict(boards=rows,board=board)
+
+    @staticmethod
+    def _board_cards(cards):
+        if not isinstance(cards,list) or len(cards)>100:
+            raise ValueError("每张画板最多放 100 个元素。")
+        result=[]
+        for data in cards:
+            if not isinstance(data,dict) or data.get("type") not in ("media","note","color"):
+                raise ValueError("画板元素无效。")
+            card=dict(type=data["type"])
+            for field,low,high,default in (("w",80,800,240),("h",60,800,180),
+                    ("x",0,2400,0),("y",0,1600,0),("zoom",100,500,100),("cx",0,100,50),("cy",0,100,50)):
+                value=data.get(field,default)
+                if type(value) is not int or not low<=value<=high:
+                    raise ValueError("画板位置或尺寸无效。")
+                card[field]=value
+            if card["x"]+card["w"]>2400 or card["y"]+card["h"]>1600:
+                raise ValueError("元素超出画板。")
+            if card["type"]=="media":
+                mid=data.get("id")
+                if type(mid) is not int or not 0<mid<2**63:
+                    raise ValueError("作品编号无效。")
+                card["id"]=mid
+            else:
+                color=data.get("color","#ffecaf")
+                text=data.get("text","")
+                if (not isinstance(color,str) or not re.fullmatch("#[a-fA-F0-9]{6}",color) or
+                        not isinstance(text,str) or len(text)>1000):
+                    raise ValueError("色卡或便签无效。")
+                card.update(color=color,text=text)
+            result.append(card)
+        return result
+
+    def edit_board(self, body):
+        bid=body.get("id")
+        with self._lock,self.conn:
+            old=set()
+            if bid is not None:
+                if type(bid) is not int or not 0<bid<2**63:
+                    raise ValueError("画板编号无效。")
+                row=self.conn.execute("SELECT revision,cards FROM inspiration_board WHERE id=?",(bid,)).fetchone()
+                if not row or type(body.get("revision")) is not int or row["revision"]!=body["revision"]:
+                    raise ValueError("画板在其他设备上已变化。请另存为新画板或刷新。")
+                old={c["id"] for c in self._board_cards(json.loads(row["cards"])) if "id" in c}
+            if body.get("delete") is True:
+                if not bid:
+                    raise ValueError("请选择已保存的画板。")
+                self.conn.execute("DELETE FROM inspiration_board WHERE id=?",(bid,))
+                return self.boards()
+            name=body.get("name")
+            if not isinstance(name,str) or not 1<=len(name.strip())<=80:
+                raise ValueError("画板名称请填写 1 至 80 个字。")
+            name=name.strip()
+            cards=self._board_cards(body.get("cards"))
+            new={c["id"] for c in cards if "id" in c}-old
+            if len(self.get_media_many(list(new)))!=len(new):
+                raise ValueError("新加入的作品已移除，请先从画板移出。")
+            if self.conn.execute("SELECT 1 FROM inspiration_board WHERE name=? AND id<>?",(name,bid or 0)).fetchone():
+                raise ValueError("已有同名画板，请换个名称。")
+            args=(name,json.dumps(cards,ensure_ascii=False),self.now_iso())
+            if bid:
+                self.conn.execute("UPDATE inspiration_board SET name=?,cards=?,updated=?,revision=revision+1 WHERE id=?",(*args,bid))
+            else:
+                if self.conn.execute("SELECT COUNT(*) FROM inspiration_board").fetchone()[0]>=40:
+                    raise ValueError("最多保存 40 张画板。")
+                bid=self.conn.execute("INSERT INTO inspiration_board(name,cards,updated) VALUES(?,?,?)",args).lastrowid
+            return self.boards(bid)
+
+    def reading_position(self):
+        with self._lock:
+            saved=self.conn.execute("""SELECT p.media_id id,p.member,p.mode,p.seconds,
+                COALESCE(NULLIF(m.alias,''),m.original_name) name FROM reading_position p
+                JOIN media m ON m.id=p.media_id WHERE slot=1 AND NOT m.missing""").fetchone()
+            if not saved:
+                return None
+            point=dict(saved)
+            if point["member"]:
+                index=self.group_member_index(point["id"],point["member"])
+                if index is None:
+                    return None
+                point["offset"]=index
+            return point
+
+    @staticmethod
+    def _play_time(row, seconds):
+        if type(seconds) not in (int,float) or not 0<=seconds<=1e7 or (
+                row["duration"] and seconds>row["duration"]+.5):
+            raise ValueError("播放位置不在有效范围内。")
+        return round(seconds,3)
+
+    def save_position(self, body):
+        with self._lock, self.conn:
+            if body.get("clear") is True:
+                self.conn.execute("DELETE FROM reading_position")
+                return
+            mid=body.get("id")
+            row=self.get_media(mid) if type(mid) is int and 0<mid<2**63 else None
+            if not row or row["missing"]:
+                raise ValueError("接续作品不存在或文件失效。")
+            member,mode,seconds=None,"detail",0
+            if row["media_type"]=="group":
+                member,mode=body.get("member"),body.get("mode")
+                if (mode not in ("vertical","double","list") or type(member) is not int or
+                        not 0<member<2**63 or self.group_member_index(mid,member) is None):
+                    raise ValueError("该成员不在当前组中。")
+            elif row["media_type"] in ("video","audio"):
+                seconds=self._play_time(row,body.get("seconds",0))
+            self.conn.execute("INSERT OR REPLACE INTO reading_position VALUES(1,?,?,?,?)",(mid,member,mode,seconds))
+
+    def video_marks(self, mid):
+        with self._lock:
+            return [dict(row) for row in self.conn.execute(
+                "SELECT id,seconds,label,notes,favorite FROM video_mark WHERE media_id=? ORDER BY seconds LIMIT 200",(mid,))]
+
+    def _mark_values(self, row, body):
+        label,notes=body.get("label",""),body.get("notes","")
+        if (not isinstance(label,str) or len(label)>150 or not isinstance(notes,str) or len(notes)>1000
+                or body.get("favorite",False) not in (0,1)):
+            raise ValueError("标签限 150 字，备注限 1000 字。")
+        return row["id"],self._play_time(row,body.get("seconds")),label.strip(),notes.strip(),int(body.get("favorite",False))
+
+    def edit_video_mark(self, body):
+        with self._lock, self.conn:
+            mid=body.get("media_id")
+            row=self.get_media(mid) if type(mid) is int and 0<mid<2**63 else None
+            if not row or row["media_type"]!="video":
+                raise ValueError("请选择视频。")
+            mark=body.get("id")
+            if mark is not None:
+                if type(mark) is not int or not 0<mark<2**63 or not self.conn.execute(
+                        "SELECT 1 FROM video_mark WHERE media_id=? AND id=?",(mid,mark)).fetchone():
+                    raise ValueError("时间点已变化，请重新打开。")
+            if body.get("delete") is True and mark:
+                self.conn.execute("DELETE FROM video_mark WHERE media_id=? AND id=?",(mid,mark))
+            elif body.get("delete") is True:
+                raise ValueError("请选择时间点。")
+            else:
+                values=self._mark_values(row,body)
+                if self.conn.execute("SELECT 1 FROM video_mark WHERE media_id=? AND seconds=? AND id<>?",
+                                     (mid,values[1],mark or 0)).fetchone():
+                    raise ValueError("这个位置已有标记，请编辑原标记。")
+                if mark:
+                    self.conn.execute("UPDATE video_mark SET seconds=?,label=?,notes=?,favorite=? WHERE id=?",(*values[1:],mark))
+                elif len(self.video_marks(mid))>=200:
+                    raise ValueError("每个视频最多保留 200 个标记。")
+                else:
+                    self.conn.execute("INSERT INTO video_mark(media_id,seconds,label,notes,favorite) VALUES(?,?,?,?,?)",values)
+            return self.video_marks(mid)
+
+    def queue_media(self, mids, add=True):
+        if not 1<=len(mids)<=60 or any(type(m) is not int or not 0<m<2**63 for m in mids):
+            raise ValueError("请选择 1 至 60 件作品。")
+        with self._lock, self.conn:
+            if len(self.get_media_many(mids))!=len(mids):
+                raise ValueError("记录已变化，请刷新。")
+            if add:
+                self.conn.executemany("INSERT OR IGNORE INTO organize_later VALUES(?,?)",
+                                      [(mid,self.now_iso()) for mid in mids])
+            else:
+                self.conn.executemany("DELETE FROM organize_later WHERE media_id=?",[(mid,) for mid in mids])
+
+    def organize_page(self, focus, offset):
+        checks = {
+            "later":"EXISTS(SELECT 1 FROM organize_later WHERE media_id=m.id)",
+            "missing":"m.missing=1",
+            "tags":"m.media_type!='group' AND NOT EXISTS(SELECT 1 FROM media_tag WHERE media_id=m.id)",
+            "authors":"m.media_type!='group' AND NOT EXISTS(SELECT 1 FROM media_author WHERE media_id=m.id)",
+            "source":"m.media_type!='group' AND NOT EXISTS(SELECT 1 FROM media_link WHERE media_id=m.id)",
+            "copies":"EXISTS(SELECT 1 FROM tool_history WHERE media_id=m.id)",
+            "marked":"EXISTS(SELECT 1 FROM video_mark WHERE media_id=m.id)",
+        }
+        if focus not in checks:
+            raise ValueError("未知的整理范围。")
+        with self._lock:
+            counts={key:self.conn.execute(f"SELECT COUNT(*) FROM media m WHERE {where}").fetchone()[0]
+                    for key,where in checks.items()}
+            rows=self.conn.execute(f"""
+                SELECT m.id,m.media_type,m.original_name,m.alias,m.missing,l.added,h.steps
+                FROM media m LEFT JOIN organize_later l ON l.media_id=m.id
+                LEFT JOIN tool_history h ON h.media_id=m.id
+                WHERE {checks[focus]} ORDER BY l.added DESC,m.id DESC LIMIT 24 OFFSET ?""",(offset,)).fetchall()
+            return dict(counts=counts,items=[dict(r) for r in rows])
+
+    def media_history(self, mid):
+        with self._lock:
+            row=self.conn.execute("SELECT steps FROM tool_history WHERE media_id=?",(mid,)).fetchone()
+            later=self.conn.execute("SELECT 1 FROM organize_later WHERE media_id=?",(mid,)).fetchone()
+            def linked(column, other):
+                return [dict(r) for r in self.conn.execute(f"""
+                    SELECT m.id,COALESCE(NULLIF(m.alias,''),m.original_name) AS name
+                    FROM tool_origin o JOIN media m ON m.id=o.{other}
+                    WHERE o.{column}=? ORDER BY o.rowid DESC LIMIT 120""",(mid,))]
+            return dict(steps=row[0] if row else "",later=bool(later),
+                        sources=linked("result_id","source_id"),copies=linked("source_id","result_id"))
+
+    def record_output(self, mid, steps, source_ids):
+        with self._lock, self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO tool_history VALUES(?,?)",(mid,steps[:1000]))
+            self.conn.executemany("""INSERT OR IGNORE INTO tool_origin(result_id,source_id)
+                SELECT ?,id FROM media WHERE id=? AND id<>?""",[(mid,s,mid) for s in source_ids[:120]])
+
+    def version_members(self, mid):
+        with self._lock:
+            return [r[0] for r in self.conn.execute("""
+                SELECT media_id FROM image_version
+                WHERE family=(SELECT family FROM image_version WHERE media_id=?)
+                ORDER BY preferred DESC,media_id LIMIT 60""", (mid,))]
+
+    def version_lists(self, ignored, offset):
+        with self._lock:
+            if ignored:
+                return [list(row) for row in self.conn.execute(
+                    "SELECT first_id,second_id FROM different_image ORDER BY rowid DESC LIMIT 13 OFFSET ?", (offset,))]
+            return [self.version_members(row[0]) for row in self.conn.execute("""
+                SELECT MAX(media_id) FROM image_version GROUP BY family HAVING COUNT(*)>1
+                ORDER BY MAX(media_id) DESC LIMIT 13 OFFSET ?""", (offset,))]
+
+    def different_images(self):
+        with self._lock:
+            return [tuple(row) for row in self.conn.execute("SELECT first_id,second_id FROM different_image")]
+
+    def edit_image_versions(self, operation, mids, preferred=None):
+        with self._lock, self.conn:
+            if not mids or len(mids)>60 or len(set(mids))!=len(mids) or any(
+                    type(mid) is not int or not 0<mid<2**63 for mid in mids):
+                raise ValueError("请选择当前页不同的图片")
+            if sum(r["media_type"]=="image" for r in self.get_media_many(mids))!=len(mids):
+                raise ValueError("图片已移除或类型不符")
+            if operation in ("ignore","restore") and len(mids)==2:
+                if operation=="ignore":
+                    if mids[1] in self.version_members(mids[0]):
+                        raise ValueError("这两张图已标为同一作品，请先解除版本关联。")
+                    self.conn.execute("INSERT OR IGNORE INTO different_image VALUES(?,?)", sorted(mids))
+                else:
+                    self.conn.execute("DELETE FROM different_image WHERE first_id=? AND second_id=?", sorted(mids))
+                return
+            if operation=="detach" and len(mids)==1:
+                self.conn.execute("DELETE FROM image_version WHERE media_id=?", mids)
+                return
+            if operation not in ("join","primary") or len(mids)<2 or type(preferred) is not int or preferred not in mids:
+                raise ValueError("请选择至少两张图及其中一张主版本。")
+            marks=",".join("?"*len(mids))
+            rows=self.conn.execute(f"SELECT DISTINCT family FROM image_version WHERE media_id IN ({marks})",mids).fetchall()
+            existing=[r[0] for r in rows]
+            for key in existing:
+                current={r[0] for r in self.conn.execute("SELECT media_id FROM image_version WHERE family=?", (key,))}
+                if len(current)>1 and not current.issubset(mids):
+                    raise ValueError("已有版本未选中，请先核对全部版本或解除原关联。")
+                if operation=="primary" and current!=set(mids):
+                    raise ValueError("版本关系已变化，请刷新。")
+            if operation=="primary" and len(existing)!=1:
+                raise ValueError("版本关系已变化，请刷新。")
+            if self.conn.execute(f"""SELECT 1 FROM different_image WHERE first_id IN ({marks})
+                    AND second_id IN ({marks}) LIMIT 1""",mids+mids).fetchone():
+                raise ValueError("所选图片存在已忽略的组合，请先恢复。")
+            family=existing[0] if existing else uuid.uuid4().hex
+            self.conn.execute(f"DELETE FROM image_version WHERE media_id IN ({marks})",mids)
+            self.conn.executemany("INSERT INTO image_version VALUES(?,?,?)",
+                                  [(mid,family,int(mid==preferred)) for mid in mids])
+
+    def _restore_versions(self, mid, data):
+        version=data.get("image_version")
+        if version:
+            key,preferred=version
+            count,has_primary=self.conn.execute("SELECT COUNT(*),MAX(preferred) FROM image_version WHERE family=?",(key,)).fetchone()
+            if count<60:
+                self.conn.execute("INSERT INTO image_version VALUES(?,?,?)",(mid,key,int(preferred and not has_primary)))
+        for peer in data.get("different",[]):
+            if self.get_media(peer):
+                self.conn.execute("INSERT OR IGNORE INTO different_image VALUES(?,?)",sorted((peer,mid)))
+
     def prepare_archive(self, media_id, file_trashed=False, *, trash_identity=None):
         with self._lock, self.conn:
             row = self.get_media(media_id)
@@ -3364,6 +4026,17 @@ class Database:
                     group = json.loads(prior[0])
                     payload.update(group_id=group["media"]["id"], group_position=group.get(
                         "member_positions", {}).get(str(media_id), group["members"].index(media_id)))
+            if row["media_type"]=="video":
+                payload["marks"]=self.video_marks(media_id)
+            payload["history"]=self.media_history(media_id)
+            payload["tool_edges"]=[list(r) for r in self.conn.execute(
+                "SELECT result_id,source_id FROM tool_origin WHERE source_id=? OR result_id=?",(media_id,media_id))]
+            version=self.conn.execute("SELECT family,preferred FROM image_version WHERE media_id=?",(media_id,)).fetchone()
+            if version:
+                payload["image_version"]=list(version)
+            payload["different"]=[r[0] for r in self.conn.execute("""
+                SELECT first_id FROM different_image WHERE second_id=?
+                UNION SELECT second_id FROM different_image WHERE first_id=?""",(media_id,media_id))]
             if trash_identity:
                 payload["trash_identity"] = trash_identity
             return self.conn.execute("INSERT INTO record_archive(created_at,payload,file_trashed) VALUES(?,?,?)",
@@ -3429,6 +4102,18 @@ class Database:
             self._put_links("media", media["id"], values.get("links", []))
             self.conn.executemany("INSERT OR IGNORE INTO capture_member VALUES(?,?,?,?)",
                                   [(*entry, media["id"]) for entry in data.get("capture_members", [])])
+            self._restore_versions(media["id"],data)
+            for mark in data.get("marks",[]):
+                self.conn.execute("INSERT INTO video_mark(media_id,seconds,label,notes,favorite) VALUES(?,?,?,?,?)",
+                                  self._mark_values(media,mark))
+            history=data.get("history") or {}
+            if history.get("later"):
+                self.conn.execute("INSERT INTO organize_later VALUES(?,?)",(media["id"],self.now_iso()))
+            if history.get("steps"):
+                self.conn.execute("INSERT INTO tool_history VALUES(?,?)",(media["id"],history["steps"]))
+            for child,source in data.get("tool_edges",[]):
+                if self.get_media(child) and self.get_media(source):
+                    self.conn.execute("INSERT OR IGNORE INTO tool_origin VALUES(?,?)",(child,source))
             self._upgrade_animation_records(media["id"])
             changes.members.add(media['id'])
             self._restore_archive_members(media, data)

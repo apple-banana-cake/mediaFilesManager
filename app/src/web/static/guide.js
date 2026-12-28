@@ -308,6 +308,8 @@
   }
 
   const relatedTopics = {
+    tagSearch:['quickTags','wordSearch','aliases'], quickTags:['tagSearch','tagSettings','aliases'],
+    wordSearch:['tagSearch','mediaContentSearch','smartCollection'],
     tools:['worklookup','workcompare','workstatistics','sourceSearch','pixelDuplicates','similar'],
     sourceSearch:['sourceSound','mediaContentSearch','tools'],
     pixelDuplicates:['similar','recovery','tools'],

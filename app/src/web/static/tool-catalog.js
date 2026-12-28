@@ -13,6 +13,10 @@ const moving = section('音视频与动图', video);
 const library = section('媒体库', '');
 
 export const catalog = {
+  visual: find('视觉检索与主题展','search','用色调、构图、氛围或库中标签找图，按季节与主题看展。','选一张参考图或输入描述。电脑用缩略图、标签和库内样例找近似画面。描述可用空格组合，如“海边 明亮 冷色”。','开始查找',[
+    {key:'query',label:'画面描述',text:true,value:''},
+    choice('focus','比较重点',{mix:'综合',style:'风格与氛围',layout:'明暗构图',color:'色调'}),
+    choice('exhibit','主题展览',{none:'自由检索',season:'本季回顾',tag:'今日话题',author:'今日发布者',color:'今日色彩'})],0,1),
   lookup: find('以图搜库','search','拿一张图片，在本地找相同或相似的画面。','差异上限越小越严格。库内选图会排除自身，文件指纹和画面相似分开标注。','搜索媒体库',[
     num('distance','画面指纹最多相差几位',8,0,24)]),
   compare: find('图片对比','compare','并排、滑动或查看两张图的差异。','按选择顺序将两张静图居中对齐，差异图越亮的地方变化越大。可同步缩放。','对比两张图',[],2),

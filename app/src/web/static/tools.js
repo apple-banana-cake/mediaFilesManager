@@ -1,10 +1,13 @@
 import {pagination} from '/controls.js';
+import {versionPanel} from '/versions.js';
 import {catalog} from '/tool-catalog.js';
 
 // Each registered tool gets a home card, a route title and a shared navigation entry.
 export const tools = {
   source: {name:'找来源', description:'用关键词、图片、视频画面或声音片段，查找作品出处和配乐。', icon:'source'},
   duplicates: {name:'图片查重', description:'比较像素或查找相似画面，逐组核对并移除多余的图片。', icon:'duplicates'},
+  board: {name:'灵感板',group:'媒体库',description:'把作品、局部画面、色卡和想法自由排在同一块画板上。',icon:'group'},
+  organize: {name:'整理中心',group:'媒体库',description:'稍后整理、定位缺失资料，查看工具副本的来源。',icon:'tasks'},
   ...catalog
 };
 
@@ -121,7 +124,7 @@ export function renderTools(host, {icon, hint, esc, androidPage, api, toast}) {
   };
 }
 
-export function renderDuplicates(host, {spec, page, api, hint, icon, esc, size, navigate, remove, pollTasks, prefs}) {
+export function renderDuplicates(host, {spec, page, api, hint, icon, esc, size, navigate, remove, pollTasks, prefs, toast}) {
   const method = spec.method === 'similar' ? 'similar' : 'pixels';
   const similar = method === 'similar', check = checks[method];
   const root = document.createElement('div');
@@ -150,11 +153,20 @@ export function renderDuplicates(host, {spec, page, api, hint, icon, esc, size, 
       </form>
       <div class="check-state"><span role="status"></span><button type="button" class="button" data-action="cancel-task" hidden>取消检查</button></div>
     </section>
+    <div class="version-bar"><button class="button" type="button" data-families>已保存的版本</button>
+      <button class="button" type="button" data-different>已确认不同</button>${hint('版本管理','versions','勾选两张或更多图片，核对各自的资料，设置主版本。')}</div>
+    <section class="versions" hidden></section>
     <div class="check-results"></div>`;
   host.replaceChildren(root);
   const find = selector => root.querySelector(selector);
   const output = find('.check-results'), status = find('[role=status]');
   const start = find('[type=submit]'), cancel = find('[data-action=cancel-task]');
+  let lastTasks=[];
+  const versions=versionPanel(root,{api,esc,size,hint,toast,refresh(){
+    loaded=null;update(lastTasks);
+  }});
+  find('[data-families]').onclick=()=>versions.list().catch(e=>toast(e.message,true));
+  find('[data-different]').onclick=()=>versions.list(true).catch(e=>toast(e.message,true));
   const threshold = find('#similar-threshold');
   const thresholdValue = find('output[for=similar-threshold]');
   function showThresholdValue() {
@@ -236,6 +248,7 @@ export function renderDuplicates(host, {spec, page, api, hint, icon, esc, size, 
         <div><h2>待核对 · ${result.count} 组，${result.total} 张${detail}</h2>
         <p>点图片查看详情，勾选文件名旁的方框移除多余项。${result.pages>1?'勾选仅限当前页。':''}</p></div>
         <button type="button" class="button" data-clear-check hidden>清空选择</button>
+        <button type="button" class="button" data-versions hidden>核对资料与版本</button>
         <button type="button" class="button" data-compare-check hidden>对比两张图</button>
         <button type="button" class="button" data-remove-check disabled>移除所选</button>
       </header>
@@ -243,13 +256,16 @@ export function renderDuplicates(host, {spec, page, api, hint, icon, esc, size, 
         ` · 当前 ${group.start+1}–${group.start+group.items.length}`:''}</span></h3>
         <div class="check-pictures">${group.items.map(picture).join('')}</div></section>`).join('')}
       <div class="pagination">${pagination(result.page,result.pages,'data-check-page','查重结果')}</div>`;
-    const chosen = () => [...output.querySelectorAll('[data-candidate]:checked')].map(input=>Number(input.dataset.candidate));
+    const chosen = () => [...new Set([...output.querySelectorAll('[data-candidate]:checked')].map(input=>Number(input.dataset.candidate)))];
+    const review=find('[data-versions]');
+    review.onclick=()=>versions.compare(chosen()).catch(e=>toast(e.message,true));
     const clear = find('[data-clear-check]'), discard = find('[data-remove-check]');
     const compare = find('[data-compare-check]');
     compare.onclick = () => navigate('compare',{pictures:chosen()});
     function selectionChanged() {
       const count = chosen().length;
       clear.hidden = discard.disabled = !count;
+      review.hidden=count<2;
       compare.hidden = count!==2;
       discard.textContent = count ? `移除所选（${count}）` : '移除所选';
     }
@@ -263,14 +279,16 @@ export function renderDuplicates(host, {spec, page, api, hint, icon, esc, size, 
       const names = result.groups.flatMap(group => group.items.filter(item=>ids.has(item.id)).map(item=>item.name));
       const wholeGroup = result.groups.some(group => group.total === group.items.length &&
         group.items.every(item=>ids.has(item.id)));
-      remove([...ids], {names, wholeGroup});
+      remove([...ids], {names, wholeGroup, peers:result.groups.map(group=>group.items.map(r=>r.id))});
     };
     for (const step of output.querySelectorAll('[data-check-page]')) step.onclick = () =>
       navigate('duplicates', {method, task:task.id}, Number(step.dataset.page));
   }
 
-  return async tasks => {
+  return update;
+  async function update(tasks){
     if (!root.isConnected || submitting) return;
+    lastTasks=tasks;
     const relevant = tasks.filter(t => matches(t,check) && (similar || !t.read_only));
     active = relevant.find(pending);
     enableStart();

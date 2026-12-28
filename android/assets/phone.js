@@ -1,4 +1,5 @@
 import {swipePictures} from '/phone-ui.js';
+import {foldTagQuery,searchTags} from '/tag-search.js';
 const $=id=>document.getElementById(id);
 let online=false, state, scope, tags, offset=0, version=0, lastGrid, pending=false;
 const tell=value=>{$('feedback').textContent=value?.message || value || ''};
@@ -182,16 +183,18 @@ click('fetchWork',async()=>{
   }finally{submitting=false;}
 });
 window.phoneShared=()=>refresh().catch(tell);
-let pageItems=[], viewing=-1, moving=false;
+let pageItems=[], viewing=-1, moving=false, viewedId;
 function open(index) {
   const item=pageItems[index];
   if(!item)return;
   viewing=offset+index;
+  viewedId=item.id;
   $('position').textContent=(viewing+1)+' / '+state.count;
   $('previousItem').disabled=viewing===0;
   $('nextItem').disabled=viewing+1>=state.count;
   const kind=item.kind, tag=kind==='audio'||kind==='video'?kind:'img';
   const player=document.createElement(tag);
+  if(tag==='video')player.poster='/phone/thumb/'+item.id;
   player.src='/phone/file/'+item.id;
   if(tag!=='img'){player.controls=true;player.autoplay=true;}
   player.onerror=()=>{if(player.isConnected)$('viewer').querySelector('p').textContent='此设备无法播放该格式 · '+item.name};
@@ -209,6 +212,11 @@ async function step(delta) {
     if($('viewer').open)open(next-offset);
   } finally {moving=false;}
 }
+click('share',()=>{
+  if(moving || !$('viewer').open)return;
+  $('stage').querySelector('video,audio')?.pause();
+  return api('/phone/share',{id:viewedId,offline:true});
+});
 click('previousItem',()=>step(-1));
 click('nextItem',()=>step(1));
 swipePictures($('stage'),'img',delta=>step(delta).catch(tell));
@@ -263,7 +271,7 @@ async function find() {
   let rows;
   if(kind==='tags'){
     tags??=(await api('/api/bootstrap')).tags;
-    rows=tags.filter(t=>t.name.toLowerCase().includes(keyword.toLowerCase()));
+    rows=searchTags(tags,foldTagQuery(keyword));
   } else if(kind==='groups')rows=(await api('/api/groups?keyword='+encodeURIComponent(keyword))).items;
   else rows=(await api('/api/media?spec='+encodeURIComponent(JSON.stringify({keyword})))).items.filter(v=>v.media_type!=='group');
   if(n!==version)return;

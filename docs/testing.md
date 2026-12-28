@@ -2,6 +2,32 @@
 
 ## 命令与选择
 
+标签拼音与首字母运行 `python testProject/test_web.py -k tag_spelling -k word_search -k visual_library_examples` 和 `python testProject/test_web_ui.py -k tag_spelling -k quick_tags -k phone_choices -k mobile_pairing -k editor_tag_settings_scrolls`。核对原名与同类名称、组合词排除、组、工具选图、标签管理、编辑草稿、快捷键、窄屏触摸和手机保存范围。单独运行界面用例 `-k tag_spelling` 并设置临时 `MFM_LAYOUT_GUIDE_DIR` 可重拍 tagSearch。
+
+缩略图与翻页运行 `python testProject/test_web.py -k local_read_reuse -k cache_revalidation -k ranges_head -k http_security` 及 `python testProject/test_web_ui.py -k grid_visible_priority -k media_pagination_dots -k library_cards_keep -k roaming_paints_existing -k phone_tools`，核对连接复用后的权限、退出、可见图优先、预加载取消和返回复用。
+
+漫游发现验证运行 `python testProject/test_web.py -k roam`、`python testProject/test_mobile.py -k separate_authority` 和 `python testProject/test_web_ui.py -k roam_discovery -k roam_modes_search_history -k roam_overview_sparse -k roam_jump_and_favorites`。覆盖跨月抽样、历史开关与清空、范围、去重、偏好、相似延伸、手机和逐件浏览。单独执行 UI 的 `-k roam_discovery` 并设置临时 `MFM_LAYOUT_GUIDE_DIR` 可重拍 discovery。
+
+多词搜索验证运行 `python testProject/test_web.py -k combined_search -k word_search -k media_content_search -k roam`、`python testProject/test_web_ui.py -k live_search_ime -k search_keeps_focus -k word_search -k media_content_search -k roam_search_matches`。覆盖同类名称、发布者别名、精确优先、组内排除、越界分页、输入法、取消旧请求、无结果调整和手机显示。单独运行 `-k word_search` 并设置临时 `MFM_LAYOUT_GUIDE_DIR` 可生成 wordSearch 图。
+
+灵感板运行 `python testProject/test_web.py -k inspiration_board`、`python testProject/test_mobile.py -k separate_authority`、`python testProject/test_web_ui.py -k board_layout_crop -k phone_tools`。验证位置和数量约束、跨设备并发、重映射、拖动、局部取景及未保存保护。
+
+视觉检索与主题展运行 `python testProject/test_web.py -k visual_` 及 `python testProject/test_web_ui.py -k visual_local_search -k page_keys_on_theme -k phone_tools`，检查标签别名、无文字样例、冷暖色与构图、持久缓存、后台补建、坏缓存回退、批量比对与逐项结果、超出缓存容量的连续扫描、缩略图更新、四种展览及逐件查看。
+
+跨设备与视频标记运行 `python testProject/test_web.py -k shared_reading`、`python testProject/test_web_ui.py -k shared_reading_exact -k video_marks_seek -k group_reading -k roam_resume`。覆盖组内改序定位、独立浏览器模拟手机、视频跳转与标记归档合并。
+
+整理中心与来源运行 `python testProject/test_web.py -k organize_later -k workshop`，界面运行 `python testProject/test_web_ui.py -k organize_later_history -k habits_opt_in -k phone_tools -k workshop`。核对工具链导入、配置重映射、权限、建议开关、编辑与草稿隔离。
+
+图片查重运行 `python testProject/test_regressions.py -k similar_`，验证批量比较和原算法的分组顺序、跨块关联、兼容回退、密集图集和中途取消。
+
+版本关系运行 `python testProject/test_web.py -k version_family`、`python testProject/test_web_ui.py -k version_comparison -k tools_similar -k pixel_review` 和手机 separate_authority。覆盖归档恢复、配置重映射、主版本、忽略恢复、移除前核对与窄屏。
+
+导入批次合并和快速打标运行 `python testProject/test_ai.py`、`python testProject/test_editor.py -k ai_`、`python testProject/test_mobile.py -k bidirectional_handoff` 和 `python testProject/test_web_ui.py -k quick_tags -k ai_import_stream -k batch_modifier_progress -k multi_import_workspace -k suspended_batches_accept`。合成模型分段返回，检查预估不出网、图片限额、容量拆分、协议回退计数、限流停止、编号、漏答、中断、复用、先保存已完成批次和左侧合计。离屏浏览器检查 F2、组词、方向键、增减、保存、从标签页进入及窄屏触摸。将 MFM_LAYOUT_GUIDE_DIR 指向临时目录可重拍 quickTags、batchCapacity 和 importStream 图片。真实模型容量、计费、系统输入法和 Android 软键盘仍需实机核对。
+
+手机分享和视频封面运行 `python testProject/test_web_ui.py -k phone_share -k mobile_pairing -k roam_reader_rotation -k cookbook_search`，验证单件、整组、空组、离线跨页、视频封面和手册。设置 `MFM_TEST_JAVA=1` 后运行 `python testProject/test_mobile.py -k android_transport`，使用临时库、配对服务与 JDK 核对文件内容、ZIP 顺序与命名、过期、越界、缺件、组变化和取消清理。真机另验系统分享面板、接收应用能否只读打开文件、取消和断网重试。
+
+连续处理与参数方案还需运行 `python testProject/test_web_ui.py -k workshop_flow` 和 `python testProject/test_mobile.py -k phone_tools`，覆盖展开组、上一步的结果、跨设备隔离、取色找图、拼接裁剪、参数复用、窄屏和返回位置。设置临时 MFM_LAYOUT_GUIDE_DIR 可重拍 toolFlow 和 toolPresets。
+
 电脑工具运行 `python testProject/test_web.py -k workshop`，覆盖输入边界、后台取消、分页、组图核对、图片与音视频输出和导出。运行 `python testProject/test_web_ui.py -k workshop -k tools_similar` 验证网页提交、跨工具入口、窄屏、任务结果、拖放粘贴和副本导入。音视频需要本机 FFmpeg、ffprobe。仅重拍手册时，将 MFM_LAYOUT_GUIDE_DIR 指向配图目录并单独运行 `-k workshop_media`。手机访问权限运行 `python testProject/test_mobile.py -k separate_authority`。
 
 工具页、找来源和查重入口使用 `python testProject/test_web_ui.py -k tools_similar -k smart_storage_preview -k source_search -k task_failure_details -k cookbook_search`。查重的分页和失效记录使用 `python testProject/test_web.py -k duplicate_tools`，旧版相似比较算法用 `python testProject/test_regressions.py -k similar_groups`，手机访问范围用 `python testProject/test_mobile.py -k separate_authority`。
@@ -39,6 +65,8 @@ Android 接入使用 `python testProject/test_mobile.py`，其中 `-k paired_and
 | 指令层级、本地引用/标题锚点、按需读取路由 | `python testProject/check_agent_docs.py`（独立标准库检查，不导入应用） |
 | Python语法 | `python -m compileall -q app testProject` |
 
+手机多批交接用 `python testProject/test_mobile.py -k phone_transfers -k bidirectional_handoff` 检查同名文件、重复回执、双向交接和编辑权。运行 `python testProject/test_web_ui.py -k phone_batches -k pc_handoff -k restart_import_link -k suspended_batches` 检查打开、切换、追加、暂离计数、重启恢复及交给手机后不自动取回。
+
 ## 夹具与清理
 
 `test_group_folders.py` 同时验证独立图片、动图、音频和视频的入库、路径迁移、分组进出、冲突重试、旧配置合并与 ZIP。仅重制手册图时设置 `MFM_VISUAL_GUIDE_DIR` 为图片输出目录，运行 `python testProject/test_group_folders.py -k visual_folder_guide_example`，截取临时库整理前后的目录树。
@@ -69,7 +97,13 @@ AI 连接与协议验证运行 `python testProject/test_ai.py`。使用合成密
 
 ## 验证边界
 
-`python testProject/test_ai.py -k review_ -k organization` 验证 Responses 末段补齐、五种协议的长度限制、断流和缺少合并目标的处理。`python testProject/test_web_ui.py -k ai_review_final_frame -k ai_review_window` 验证长回复与结果同时到达时的预览位置、完整建议、错误提示及保存。
+`python testProject/test_editor.py -k receipt_time -k restart_during_import` 覆盖分批接收、重启后反序确认、去重和成组、旧清单与未完成上传、导入中断后重试。`python testProject/test_web.py -k retry_failed_import` 覆盖文件夹导入重试。`python testProject/test_mobile.py -k bidirectional_handoff -k confirmed_group_import` 检查手机暂存时间在交接和直接导入时的传递及未来时间回退。
+
+`python testProject/test_web_ui.py -k receipt_time` 检查接收时间排序、日期兼容、详情及手机问号。可设置 `MFM_LAYOUT_GUIDE_DIR` 重拍手册的两张配图。`-k batch_modifier_progress` 检查四批一起确认时遇到失败再提交，五件媒体仍各自使用原批次的接收时间。
+
+`python testProject/test_ai.py -k review_ -k organization` 验证五种协议的流式和完整回复、思考与正文分离、并行工具参数、DeepSeek 服务端调用去重、用量、截断、断流和合并目标。`python testProject/test_web_ui.py -k ai_review_` 验证模型识别、长回复跟随和暂停、桌面与 Android 分栏、错误提示及保存。设置 `MFM_LAYOUT_GUIDE_DIR` 并运行 `-k ai_review_deepseek` 可用合成响应重拍模型活动配图。
+
+`python testProject/test_mobile.py -k phone_tag_review_activity` 使用临时配对的本机 HTTPS 服务检查手机访问权限、活动事件、隐藏字段过滤及复用时不重放上轮内容。
 
 `python testProject/test_ai.py` 核对公共前缀、自动思考档位、按编号分组与旧回复还原、缓存额度与重开、并发复用、协议回退及普通和流式回复的 token 字段。`python testProject/test_editor.py -k ai_` 检查有效输入变更与失败重试。`python testProject/test_web_ui.py -k ai_resume_usage_and_refresh` 在两件合成作品上停止、继续、拒绝和强制重算；设置 `MFM_AI_USAGE_GUIDE_DIR` 和 `MFM_GUIDE_BROWSER` 可重拍手册配图。合成响应只验证统计方式，实际缓存命中与费用需查看所选服务的用量。
 

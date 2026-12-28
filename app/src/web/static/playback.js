@@ -13,7 +13,9 @@ export function previewMarkup(row, source, escapedTitle) {
   }
   if (kind === 'video') {
     const animation = row.media_type === 'animation' ? ' muted loop autoplay playsinline' : '';
-    return `<video controls preload="metadata"${animation} src="${source}" aria-label="${escapedTitle}"></video>`;
+    // Only library media have a thumbnail. Drafts can use local/blob URLs.
+    const poster = /^\/media\/(\d+)$/.exec(source);
+    return `<video controls preload="metadata"${animation}${poster ? ` poster="/thumb/${poster[1]}"` : ''} src="${source}" aria-label="${escapedTitle}"></video>`;
   }
   if (kind === 'audio') return `<audio controls preload="metadata" src="${source}" aria-label="${escapedTitle}"></audio>`;
   return '';

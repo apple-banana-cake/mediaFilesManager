@@ -244,7 +244,7 @@ def delete_thumbnail(media_id):
 def import_files(database, files, target_subdir="", mode="copy",
                  progress_cb=None, cancel_event=None, metadata_roots=None,
                  recognize_folders=True, annotations=None, animation_files=(), *, defer_finish=False, batch_id=None,
-                 copy_stage=None):
+                 copy_stage=None, received_at=None):
     """把文件导入 media 目录。返回统计字典。"""
     subdir = sanitize_subdir(target_subdir)
     if subdir and database.is_group_directory(subdir.split('/')[0]):
@@ -275,7 +275,8 @@ def import_files(database, files, target_subdir="", mode="copy",
         try:
             metadata = (annotations.get(str(source)) if annotations is not None else
                         metadata_for_file(source, metadata_roots) if recognize_folders else None)
-            result = _import_one(database, source, subdir, mode, source in animation_files, batch_id, copy_stage)
+            result = _import_one(database, source, subdir, mode, source in animation_files, batch_id, copy_stage,
+                                 received_at[source] if received_at is not None else None)
             stats["file_ids"][str(source)] = result["media_id"]
             if metadata:
                 apply_metadata(database, result["media_id"], metadata)
@@ -311,7 +312,7 @@ def _copy_media(source, dest, copy_stage):
 
 
 def _import_one(database, source: Path, subdir: str, mode: str, is_animation=False, batch_id=None,
-                copy_stage=None):
+                copy_stage=None, received_at=None):
     if not source.is_file():
         raise FileNotFoundError(f"文件不存在：{source}")
 
@@ -424,6 +425,7 @@ def _import_one(database, source: Path, subdir: str, mode: str, is_animation=Fal
         height=height,
         duration=duration,
         phash=phash,
+        imported_at=received_at,
         sha256=digest,
         import_batch_id=batch_id,
         display_metadata_checked=bool(width and height),

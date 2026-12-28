@@ -659,11 +659,14 @@ class CaptureService:
                              if path not in upload['digests']}
                 with self.lock:
                     upload['digests'].update(generated)
+                    for path in generated:
+                        upload['received_at'][path] = import_drafts.receipt_time()
                     for i, path in enumerate(files):
                         if path in image_formats:
                             target = path.with_suffix(image_formats[path])
                             path.rename(target)
                             upload['digests'][target] = upload['digests'].pop(path)
+                            upload['received_at'][target] = upload['received_at'].pop(path)
                             assets[i]['filename'] = target.name
                             files[i] = target
                     upload['animation_files'] = animations
